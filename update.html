@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Обновить Книжную летопись</title>
+<style>
+*{box-sizing:border-box}body{font:1rem/1.5 system-ui,sans-serif;background:#f4f7f6;color:#18342e;margin:0;padding:24px}main{max-width:480px;margin:6vh auto;background:white;border-radius:18px;padding:20px;border:1px solid #d6e5df}h1{font-size:1.55rem;margin:0}a,button{display:inline-block;font:inherit;font-weight:700;color:white;background:#176250;border:0;border-radius:9px;padding:10px 14px;text-decoration:none}a[hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+<h1>Обновление «Книжной летописи»</h1>
+<p id="status" role="status">Проверяю версию сканера…</p>
+<p>Книги и фотографии при обновлении не удаляются.</p>
+<a id="open" href="./?release=11#/add" hidden>Открыть сканер v11</a>
+<button id="retry" type="button" hidden>Проверить ещё раз</button>
+</main>
+<script>
+const statusBox = document.querySelector('#status'), open = document.querySelector('#open'), retry = document.querySelector('#retry');
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+function version(worker) {
+  if (!worker || worker.state !== 'activated') return Promise.resolve(null);
+  return new Promise(resolve => {
+    const channel = new MessageChannel();
+    const end = setTimeout(() => { channel.port1.close(); resolve(null); }, 400);
+    channel.port1.onmessage = e => { clearTimeout(end); channel.port1.close(); resolve(e.data); };
+    try { worker.postMessage('letopis-version', [channel.port2]); }
+    catch { clearTimeout(end); channel.port1.close(); resolve(null); }
+  });
+}
+async function check() {
+  open.hidden = true;
+  retry.hidden = true;
+  statusBox.textContent = 'Проверяю версию сканера…';
+  try {
+    if (!('serviceWorker' in navigator)) throw Error('unsupported');
+    const r = await navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' });
+    await r.update().catch(() => {});
+    for (let i = 0; i < 20; i++) {
+      if (await version(r.active) === 'letopis-v11') {
+        statusBox.textContent = 'Сканер v11 готов. На главном экране появится зелёная метка.';
+        open.hidden = false;
+        return;
+      }
+      await pause(450);
+    }
+    statusBox.textContent = 'Новая версия ещё не загрузилась. Проверьте интернет и попробуйте ещё раз.';
+  } catch {
+    statusBox.textContent = 'Не удалось проверить версию. Откройте эту страницу в Chrome и попробуйте ещё раз.';
+  }
+  retry.hidden = false;
+}
+retry.onclick = check;
+check();
+</script>
+</body>
+</html>

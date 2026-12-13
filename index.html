@@ -13,10 +13,14 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" href="icons/favicon.png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="styles.css?v=11">
 </head>
 <body>
 <div id="app" class="app">
+  <div class="release-bar">
+    <span id="appRelease" class="release-label" hidden></span>
+    <button id="readyUpdate" class="btn ghost" type="button" hidden>Обновить экран</button>
+  </div>
   <main id="view" class="view" tabindex="-1"></main>
   <nav class="tabbar" aria-label="Разделы">
     <a href="#/shelf" data-tab="shelf" class="tab">
@@ -42,6 +46,6 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <div id="modal" class="modal" hidden></div>
 </div>
-<script type="module" src="js/app.js"></script>
+<script type="module" src="js/app.js?v=11"></script>
 </body>
 </html>

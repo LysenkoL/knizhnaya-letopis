@@ -21,7 +21,7 @@ const FACES = [
   { v: 4, label: 'Очень понравилось', mouth: 'M7.5 13h9c-.6 3-2.4 4.5-4.5 4.5S8.1 16 7.5 13z' },
 ];
 const COVER_COLORS = ['#3E7C6B', '#2D3E7A', '#B04A5A', '#8A6A2E', '#5B4A9E', '#2F6F8F', '#A0522D'];
-const APP_VERSION = '2026-12-13.1';
+const APP_VERSION = 'v11';
 const SCRIPT_VERSION_NEEDED = 5;
 const REC_MAX_SECONDS = 180;
 
@@ -307,7 +307,7 @@ routes.add = async (r) => {
     const isbn = pendingIsbn;
     pendingIsbn = null;
     draft = newDraft();
-    findByIsbn(isbn);
+    findByIsbn(isbn, true);
     return;
   }
   const editId = r.q.get('edit');
@@ -432,6 +432,10 @@ async function findByIsbn(isbn, scanned = false) {
     lookupMessage: scanned ? `ISBN считан: ${isbn}. Ищу книгу…` : `Ищу ISBN ${isbn}…`,
   });
   renderForm();
+  if (scanned) {
+    window.scrollTo(0, 0);
+    $('#isbnMsg')?.focus({ preventScroll: true });
+  }
   const current = () => tick === isbnAttempt && draft === target && location.hash === routeId &&
     target.stage === 'form' && target.isbn === isbn && !target.saving;
   const message = (value) => {
@@ -483,7 +487,7 @@ async function refindFromForm() {
 }
 
 // ----- сканер -----
-function openScanner(onIsbn = (isbn) => findByIsbn(isbn, true), manualSel = '#isbnIn') {
+function openScanner(onIsbn = (isbn) => findByIsbn(isbn, true), manualSel = '#isbnIn', actionLabel = 'Добавить книгу') {
   if (!cameraAvailable() || $('.scanner')) return;
   const wrap = document.createElement('div');
   wrap.className = 'scanner';
@@ -518,12 +522,29 @@ function openScanner(onIsbn = (isbn) => findByIsbn(isbn, true), manualSel = '#is
   $('#scanClose', wrap).focus();
   $('#scanManual', wrap).onclick = () => { close(); $(manualSel)?.focus(); };
   const msg = $('#scanMsg', wrap), swap = $('#scanNextCamera', wrap);
-  const cameraError = (e) => {
+  function showScanCard(isbn, error) {
     if (closed) return;
-    close();
-    $(manualSel)?.focus();
-    toast(e?.name === 'NotAllowedError' ? 'Камера не разрешена. Можно ввести ISBN вручную.' : 'Камера недоступна. Введите ISBN вручную или откройте сканер ещё раз.', 5000);
-  };
+    ctl?.abort(); stop();
+    wrap.classList.add('scanner-result');
+    wrap.setAttribute('aria-labelledby', 'scanResultTitle');
+    wrap.removeAttribute('aria-label');
+    wrap.innerHTML = `<div class="card stack scan-receipt">
+      <h2 class="h2" id="scanResultTitle" tabindex="-1">${isbn ? 'Штрихкод считан' : 'Камера недоступна'}</h2>
+      ${isbn
+        ? `<p class="scan-code">ISBN <b>${esc(isbn)}</b></p><button class="btn accent" id="scanUse" type="button">${esc(actionLabel)}</button>`
+        : `<p>${error?.name === 'NotAllowedError' ? 'Браузер не разрешил доступ к камере.' : 'Не удалось запустить камеру.'}</p>`}
+      <button class="btn ghost" id="scanAgain" type="button">Сканировать ещё раз</button>
+      <button class="btn ghost" id="scanType" type="button">Ввести ISBN вручную</button>
+      <button class="btn plain" id="scanCancel" type="button">Закрыть</button>
+    </div>`;
+    $('#scanResultTitle', wrap).focus();
+    const use = $('#scanUse', wrap);
+    if (use) use.onclick = () => { close(); void onIsbn(isbn); };
+    $('#scanAgain', wrap).onclick = () => { close(true); openScanner(onIsbn, manualSel, actionLabel); };
+    $('#scanType', wrap).onclick = () => { close(); $(manualSel)?.focus(); };
+    $('#scanCancel', wrap).onclick = () => close(true);
+  }
+  const cameraError = (e) => showScanCard(null, e);
   async function launch(deviceId) {
     ctl?.abort(); stop();
     const local = ctl = new AbortController();
@@ -532,8 +553,7 @@ function openScanner(onIsbn = (isbn) => findByIsbn(isbn, true), manualSel = '#is
     try {
       const dispose = await startScanner($('video', wrap), (isbn) => {
         if (!live()) return;
-        close();
-        onIsbn(isbn);
+        showScanCard(isbn);
       }, (state) => {
         if (!live()) return;
         msg.textContent = state === 'reading' ? 'Вижу ISBN, подтверждаю номер…'
@@ -570,7 +590,7 @@ function renderForm() {
       <h1 class="title-hand" style="flex:1">${editing ? 'Изменить книгу' : 'Новая книга'}</h1>
     </div>
     <div class="status warn" id="duplicateMsg" ${draft.dupInfo ? '' : 'hidden'}>${esc(draft.dupInfo)}</div>
-    <p id="isbnMsg" class="lookup-status small" role="status">${esc(draft.lookupMessage || '')}</p>
+    <p id="isbnMsg" class="lookup-status small" role="status" tabindex="-1">${esc(draft.lookupMessage || '')}</p>
     <div class="card stack">
       <label class="field">Название *<input class="input" id="fTitle" value="${esc(draft.title)}" autocomplete="off"></label>
       <label class="field">Автор<input class="input" id="fAuthor" value="${esc(draft.author)}" autocomplete="off"></label>
@@ -628,7 +648,7 @@ function renderForm() {
   bind('#fPublisher', 'publisher'); bind('#fYear', 'year');
   $('#fIsbnFind').onclick = refindFromForm;
   const rs = $('#rescanBtn');
-  if (rs) rs.onclick = () => openScanner((isbn) => findByIsbn(isbn, true), '#fIsbn');
+  if (rs) rs.onclick = () => openScanner((isbn) => findByIsbn(isbn, true), '#fIsbn', 'Подставить ISBN');
   $('#fIsbn').oninput = (e) => {
     isbnAttempt++;
     draft.isbn = e.target.value;
@@ -1031,30 +1051,43 @@ async function checkIsbn(isbn, scanned = false) {
   const box = $('#chkResult');
   if (!box) return;
   const request = ++checkRequest;
-  const books = (await db.getAll('books')).filter(b => !b.deleted);
-  if (request !== checkRequest || !box.isConnected) return;
+  box.innerHTML = `<div class="card stack chk-card">
+    <p class="scan-code" id="chkCode" tabindex="-1">ISBN <b>${esc(isbn)}</b></p>
+    <div id="chkDetails" role="status">Проверяю в летописи…</div>
+    <button class="btn accent" id="chkAdd" type="button">${ic('plus')}Добавить книгу</button>
+  </div>`;
+  const field = $('#chkIn');
+  if (field) field.value = isbn;
+  $('#chkAdd', box).onclick = () => { pendingIsbn = isbn; location.hash = '#/add'; };
+  const details = $('#chkDetails', box);
+  const card = details.parentElement;
+  $('#chkCode', box).focus({ preventScroll: true });
+  box.scrollIntoView({ block: 'nearest' });
+  let books;
+  try {
+    books = (await db.getAll('books')).filter(b => !b.deleted);
+  } catch {
+    if (request === checkRequest && details.isConnected) details.textContent = 'Не удалось проверить записи на устройстве.';
+    return;
+  }
+  if (request !== checkRequest || !details.isConnected) return;
   const exact = books.filter(b => normalizeIsbn(b.isbn) === isbn).sort((x, y) => (y.date || '').localeCompare(x.date || ''));
   if (exact.length) {
     if (scanned && navigator.vibrate) navigator.vibrate([150, 80, 150]);
-    box.innerHTML = `<div class="card stack chk-card read">
-      <div class="chk-head read">${ic('check')}Уже читали${exact.length > 1 ? ` · ${exact.length} раза` : ''}</div>
-      ${readingsHtml(exact)}
-    </div>`;
+    card.classList.add('read');
+    details.innerHTML = `<div class="chk-head read">${ic('check')}Уже читали${exact.length > 1 ? ` · ${exact.length} раза` : ''}</div>
+      ${readingsHtml(exact)}`;
+    $('#chkAdd', box).textContent = 'Записать ещё одно прочтение';
     hydrateCovers(box);
     rememberCheck(isbn, exact[0].title, true);
-    box.scrollIntoView({ block: 'start', behavior: 'smooth' });
     return;
   }
   if (scanned && navigator.vibrate) navigator.vibrate(60);
-  box.innerHTML = `<div class="card stack chk-card new">
-    <div class="chk-head new">${ic('plus')}Ещё не читали — можно брать!</div>
-    <div id="chkCat" class="row small muted"><span class="spinner"></span>Узнаю название… (ISBN ${esc(isbn)})</div>
-    <div id="chkSimilar"></div>
-    <button class="btn ghost" id="chkAdd">${ic('pen')}Уже прочитали — записать в летопись</button>
-  </div>`;
-  $('#chkAdd').onclick = () => { pendingIsbn = isbn; location.hash = '#/add'; };
+  card.classList.add('new');
+  details.innerHTML = `<div class="chk-head new">${ic('plus')}Этого ISBN нет в летописи</div>
+    <div id="chkCat" class="row small muted"><span class="spinner"></span>Узнаю название…</div>
+    <div id="chkSimilar"></div>`;
   rememberCheck(isbn, '', false);
-  box.scrollIntoView({ block: 'start', behavior: 'smooth' });
 
   // Название из каталога — и проверка, не читали ли то же самое в другом издании
   const res = await lookupIsbn(isbn, sync.serverLookup).catch(() => null);
@@ -1120,7 +1153,7 @@ routes.check = async () => {
       <button class="btn" type="submit" aria-label="Проверить">${ic('search')}</button></div>
     </form>
     <section id="chkHistory"></section>`;
-  $('#chkScan').onclick = () => openScanner((isbn) => checkIsbn(isbn, true), '#chkIn');
+  $('#chkScan').onclick = () => openScanner((isbn) => checkIsbn(isbn, true), '#chkIn', 'Проверить в летописи');
   if (!cameraAvailable()) $('#chkScan').disabled = true;
   $('#chkForm').onsubmit = (e) => { e.preventDefault(); const q = $('#chkIn').value.trim(); if (q) { checkRequest++; checkText(q); } };
   renderCheckHistory();
@@ -1389,24 +1422,41 @@ function isStandalone() {
 window.addEventListener('hashchange', route);
 window.addEventListener('online', () => sync.syncNow());
 
+const badge = $('#appRelease');
+if (badge) {
+  badge.textContent = `Сканер · ${APP_VERSION}`;
+  badge.hidden = false;
+}
+
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  let previous = navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    const next = navigator.serviceWorker.controller;
+    const button = $('#readyUpdate');
+    if (previous && next && next !== previous && button) {
+      button.hidden = false;
+      button.onclick = () => {
+        if (draft && !window.confirm('Обновить экран? Несохранённые изменения формы могут пропасть.')) return;
+        location.reload();
+      };
+    }
+    previous = next;
+  });
+  const register = navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+  let lastCheck = 0;
+  function checkUpdate() {
+    if (Date.now() - lastCheck < 30000) return;
+    lastCheck = Date.now();
+    register.then(r => r.update()).catch(() => {});
+  }
+  checkUpdate();
+  window.addEventListener('online', checkUpdate);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkUpdate(); });
+}
+
 (async function start() {
   db.askPersist();
   await sync.refreshStatus();
-  if (!location.hash) location.replace('#/shelf');
   await route();
   sync.syncNow();
-  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
-    // Когда на GitHub выходит новая версия — один раз перезагружаемся, чтобы она включилась.
-    const hadController = !!navigator.serviceWorker.controller;
-    let reloaded = false;
-    navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController || reloaded || draft) return;
-      reloaded = true;
-      location.reload();
-    });
-    navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => {});
-  }
 })();
-
-// для проверки в консоли
-window.__letopis = { db, sync, probeImage };

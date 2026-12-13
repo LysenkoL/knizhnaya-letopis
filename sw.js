@@ -1,6 +1,6 @@
 // Офлайн-режим: приложение открывается и без интернета.
 // При изменении файлов приложения увеличьте номер версии.
-const VERSION = 'letopis-v10';
+const VERSION = 'letopis-v11';
 const SHELL = [
   './',
   'index.html',
@@ -31,7 +31,7 @@ const SHELL = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(file => new Request(new URL(file, self.registration.scope), { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -56,4 +56,8 @@ self.addEventListener('fetch', (e) => {
     if (cached) return cached;
     return fetch(req);
   }));
+});
+
+self.addEventListener('message', e => {
+  if (e.data === 'letopis-version') e.ports[0]?.postMessage(VERSION);
 });
