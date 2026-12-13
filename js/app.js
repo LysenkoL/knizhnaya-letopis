@@ -1,8 +1,11 @@
 // Книжная летопись — семейный читательский дневник.
 import * as db from './db.js';
 import * as sync from './sync.js';
-import { normalizeIsbn, lookupIsbn, searchByTitle, downloadImage, shrinkPhoto, probeImage } from './lookup.js';
+import { normalizeIsbn, lookupIsbn, searchByTitle, downloadImage, shrinkPhoto, probeImage, sameWork } from './lookup.js';
 import { startScanner, cameraAvailable } from './scanner.js';
+import { readingStats, readingVoiceStatus } from './reading-stats.js';
+import { editCover } from './cover-editor.js';
+import { makeBackup, readBackup, decodeBackupMedia } from './backup.js';
 
 // ===================== справочники =====================
 const WHO = {
@@ -21,7 +24,7 @@ const FACES = [
   { v: 4, label: 'Очень понравилось', mouth: 'M7.5 13h9c-.6 3-2.4 4.5-4.5 4.5S8.1 16 7.5 13z' },
 ];
 const COVER_COLORS = ['#3E7C6B', '#2D3E7A', '#B04A5A', '#8A6A2E', '#5B4A9E', '#2F6F8F', '#A0522D'];
-const APP_VERSION = 'v11';
+const APP_VERSION = 'v12';
 const SCRIPT_VERSION_NEEDED = 5;
 const REC_MAX_SECONDS = 180;
 
@@ -114,20 +117,35 @@ function toast(msg, ms = 2600) {
 }
 
 function confirmModal({ title, text, ok = 'Да', cancel = 'Отмена', danger = false }) {
+  const m = document.getElementById('modal');
+  if (!m.hidden) return Promise.resolve(false);
   return new Promise((resolve) => {
-    const m = document.getElementById('modal');
+    const opener = document.activeElement;
     m.innerHTML = `<div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="mt">
       <h2 id="mt">${esc(title)}</h2>${text ? `<p>${esc(text)}</p>` : ''}
       <div class="modal-btns"><button class="btn ghost" data-r="0">${esc(cancel)}</button>
       <button class="btn ${danger ? 'danger' : ''}" data-r="1">${esc(ok)}</button></div></div>`;
     m.hidden = false;
-    const close = (v) => { m.hidden = true; m.innerHTML = ''; resolve(v); };
-    m.onclick = (e) => {
-      const b = e.target.closest('[data-r]');
-      if (b) close(b.dataset.r === '1');
+    const buttons = $$('[data-r]', m);
+    const close = (v) => {
+      m.hidden = true; m.innerHTML = ''; m.onclick = null;
+      document.removeEventListener('keydown', onKey, true);
+      if (opener?.isConnected) opener.focus({preventScroll:true});
+      resolve(v);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); close(false); }
+      if (e.key === 'Tab' && (e.shiftKey ? document.activeElement === buttons[0] : document.activeElement === buttons[1])) {
+        e.preventDefault(); buttons[e.shiftKey ? 1 : 0].focus();
+      }
+    };
+    m.onclick = e => {
+      const button = e.target.closest('[data-r]');
+      if (button) close(button.dataset.r === '1');
       else if (e.target === m) close(false);
     };
-    $('[data-r="1"]', m).focus();
+    document.addEventListener('keydown', onKey, true);
+    buttons[danger ? 0 : 1].focus();
   });
 }
 
@@ -184,12 +202,58 @@ function parseHash() {
 }
 
 const routes = {};
+let renderedHash = location.hash, decidingLeave = false, returnView = null;
+const cardSources = new Map();
+const sectionOf = hash => /^#\/(shelf|chronicle|check)(?:\?|$)/.exec(hash)?.[1];
+document.addEventListener('click', e => {
+  const link = e.target.closest?.('a[href^="#/book/"]');
+  const source = sectionOf(location.hash);
+  if (!link || !source || e.defaultPrevented) return;
+  const match = /^#\/book\/([^?]+)/.exec(link.hash);
+  if (match) cardSources.set(decodeURIComponent(match[1]), {hash: location.hash, y: window.scrollY, query: $('#chkIn')?.value || ''});
+});
+function draftFingerprint(d) {
+  if (!d) return '';
+  const c = d.cover, a = d.audio;
+  return JSON.stringify([d.title,d.author,d.pages,d.isbn,d.isbnInput,d.publisher,d.year,d.who,d.date,d.source,d.rating,d.note,
+    c?.objectUrl || c?.url || c?.fileId || '', a?.fileId || '', d.audioRemoved || false]);
+}
+function draftNeedsGuard() {
+  if (!draft || draft.stage !== 'form') return false;
+  return recordingBusy() || draft.audio?.type === 'blob' || draftFingerprint(draft) !== draft.baseline;
+}
+async function allowDraftLeave() {
+  if (draft?.saving) return false;
+  if (draftNeedsGuard() && !await confirmModal({title:'Уйти без сохранения?',text:'Несохранённые изменения и голосовой отзыв будут потеряны.',ok:'Уйти',cancel:'Остаться',danger:true})) return false;
+  await stopRecording(true);
+  if (draft?.cover?.objectUrl) URL.revokeObjectURL(draft.cover.objectUrl);
+  return true;
+}
 async function route() {
+  const next = location.hash;
+  if (next !== renderedHash && /^#\/add(?:\?|$)/.test(renderedHash) && draft) {
+    if (draft.saving || decidingLeave) { history.replaceState(null,'',renderedHash || location.pathname); return; }
+    if (draftNeedsGuard()) {
+      history.replaceState(null,'',renderedHash || location.pathname);
+      decidingLeave = true;
+      const ok = await allowDraftLeave();
+      decidingLeave = false;
+      if (!ok) return;
+      draft = null;
+      storedIsbn(null);
+      location.hash = next || '#/shelf';
+      return;
+    }
+    await stopRecording(true);
+    draft = null;
+  }
+  renderedHash = next;
+  stopPlayer();
   cleanups.forEach(f => { try { f(); } catch (e) { /* ignore */ } });
   cleanups = [];
   const r = parseHash();
   const fn = routes[r.name] || routes.shelf;
-  const tab = r.name === 'book' ? 'shelf' : r.name;
+  const tab = r.name === 'book' ? (sectionOf(cardSources.get(r.arg)?.hash || '') || 'shelf') : r.name;
   $$('.tab').forEach(a => a.classList.toggle('active', a.dataset.tab === tab));
   $$('.tab').forEach(a => (a.dataset.tab === tab ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
   try {
@@ -198,14 +262,21 @@ async function route() {
     console.error(e);
     view.innerHTML = `<div class="card"><b>Что-то пошло не так</b><p class="muted small">${esc(e.message)}</p></div>`;
   }
-  window.scrollTo(0, 0);
+  if (returnView && returnView.hash === next && next === location.hash) {
+    const source = returnView; returnView = null;
+    if (source.query && $('#chkIn')) {
+      $('#chkIn').value = source.query;
+      $('#chkForm')?.requestSubmit();
+    }
+    window.scrollTo(0, source.y);
+  } else window.scrollTo(0, 0);
 }
 
 function syncDotHtml() {
   const s = sync.status;
   const map = {
     off: ['', 'Хранилище не подключено'],
-    ok: ['ok', 'Сохранено в Google'],
+    ok: ['ok', 'Очередь отправки пуста'],
     pending: ['pending', `Ждёт отправки: ${s.pending}`],
     syncing: ['pending', 'Сохраняю…'],
     error: ['error', 'Ошибка сохранения'],
@@ -221,14 +292,14 @@ window.addEventListener('sync-status', () => {
 
 // ===================== ПОЛКА =====================
 routes.shelf = async () => {
-  const { books, sessions } = await loadData();
+  const { books } = await loadData();
   const filter = getPref('filter', 'all');
   const year = new Date().getFullYear();
-  const inYear = (b) => parseDate(b.date).y === year;
-  const mamaBooks = books.filter(b => forWho(b, 'mama'));
-  const alexBooks = books.filter(b => forWho(b, 'alexandra'));
-  const mamaPagesYear = mamaBooks.filter(inYear).reduce((s, b) => s + (Number(b.pages) || 0), 0);
-  const alexPagesYear = alexBooks.filter(inYear).reduce((s, b) => s + (Number(b.pages) || 0), 0);
+  const yearBooks = books.filter(b => parseDate(b.date).y === year);
+  const mama = readingStats(yearBooks.filter(b => forWho(b, 'mama')));
+  const alex = readingStats(yearBooks.filter(b => forWho(b, 'alexandra')));
+  const periodReadings = (n) => n + ' ' + plural(n, 'прочтение', 'прочтения', 'прочтений');
+  const periodPages = (r) => r.pageEntries ? nPages(r.pages) + (r.pageEntries < r.total ? ' · указаны не все' : '') : 'Страницы не указаны';
 
   const shown = books.filter(b => forWho(b, filter));
   const groups = new Map();
@@ -249,9 +320,10 @@ routes.shelf = async () => {
     </div>
     <div class="row between">${syncDotHtml()}</div>
     <div class="grid2">
-      <div class="card stat"><span class="who">Мама</span><span class="num">${nBooks(mamaBooks.length)}</span><span class="sub">${nPages(mamaPagesYear)} в ${year}</span></div>
-      <div class="card stat"><span class="who" style="color:var(--alex)">Александра</span><span class="num">${nBooks(alexBooks.length)}</span><span class="sub">${nPages(alexPagesYear)} в ${year}</span></div>
+      <div class="card stat"><span class="who">Мама · ${year}</span><span class="num">${periodReadings(mama.total)}</span><span class="sub">${periodPages(mama)}</span></div>
+      <div class="card stat"><span class="who" style="color:var(--alex)">Александра · ${year}</span><span class="num">${periodReadings(alex.total)}</span><span class="sub">${periodPages(alex)}</span></div>
     </div>
+    ${yearBooks.some(b => b.who === 'together') ? '<p class="small muted">В личных итогах учитываются и книги, прочитанные вместе.</p>' : ''}
     <div class="seg" role="group" aria-label="Чьи книги показать">
       ${[['all', 'Все'], ['mama', 'Мама'], ['alexandra', 'Александра']].map(([k, l]) => `<button data-f="${k}" aria-pressed="${filter === k}">${l}</button>`).join('')}
     </div>
@@ -272,7 +344,7 @@ routes.shelf = async () => {
       </section>`).join('') : `
       <div class="card empty">
         <span class="title-hand" style="font-size:32px">Здесь будет ваша полка</span>
-        <p>Нажмите на большой плюс внизу, отсканируйте штрихкод книги — и она появится здесь с обложкой.</p>
+        <p>Нажмите «Добавить», чтобы отсканировать ISBN или ввести название. Фото обложки и голосовой отзыв можно добавить потом.</p>
         <a class="btn accent" href="#/add">${ic('barcode')}Добавить первую книгу</a>
       </div>`}
   `;
@@ -307,7 +379,7 @@ routes.add = async (r) => {
     const isbn = pendingIsbn;
     pendingIsbn = null;
     draft = newDraft();
-    findByIsbn(isbn, true);
+    void findByIsbn(isbn, true);
     return;
   }
   const editId = r.q.get('edit');
@@ -323,6 +395,7 @@ routes.add = async (r) => {
         cover: b.coverFile ? { type: 'file', fileId: b.coverFile } : (b.coverUrl ? { type: 'url', url: b.coverUrl } : null),
         audio: b.audioFile ? { type: 'file', fileId: b.audioFile, sec: b.audioSec || 0 } : null,
       };
+      draft.baseline = draftFingerprint(draft);
     }
   } else if (!draft || draft.editId) {
     draft = newDraft();
@@ -375,7 +448,7 @@ function renderFind() {
     box.innerHTML = list.map((x, i) => `
       <button type="button" class="result" data-i="${i}">
         ${coverHtml({ title: x.title, coverUrl: x.cover || '' })}
-        <div><b>${esc(x.title)}</b><span>${esc([x.author, x.year, x.pages ? x.pages + ' стр.' : ''].filter(Boolean).join(' · '))}</span></div>
+        <div><b>${esc(x.title)}</b><span>${esc([x.author, x.year, x.pages ? x.pages + ' стр.' : '', x.workOnly ? 'издание не проверено' : ''].filter(Boolean).join(' · '))}</span></div>
       </button>`).join('');
     hydrateCovers(box);
     $$('.result', box).forEach(btn => btn.onclick = () => chooseResult(list[Number(btn.dataset.i)]));
@@ -383,7 +456,7 @@ function renderFind() {
 }
 
 async function chooseResult(x) {
-  const target = draft, routeId = location.hash;
+  const target = draft, routeId = location.hash, tick = ++isbnAttempt;
   Object.assign(target, {
     stage: 'form', fromCatalog: true, title: x.title, author: x.author, pages: x.pages || '', isbn: x.isbn || '',
     publisher: x.publisher || '', year: x.year || '', notFound: '',
@@ -391,15 +464,15 @@ async function chooseResult(x) {
   });
   draft.cover = x.cover ? { type: 'url', url: x.cover } : null;
   await checkDuplicate(target);
-  if (draft !== target || location.hash !== routeId) return;
+  if (draft !== target || location.hash !== routeId || tick !== isbnAttempt) return;
   renderForm();
   if (x.isbn) {
     // Ищем обложки получше по ISBN
     const more = await lookupIsbn(x.isbn, sync.serverLookup).catch(() => null);
-    if (more && draft === target && location.hash === routeId && !target.saving && target.stage === 'form' && target.isbn === x.isbn) {
+    if (more && draft === target && location.hash === routeId && tick === isbnAttempt && !target.saving && target.stage === 'form' && target.isbn === x.isbn) {
       draft.candidates = [...new Set([...more.covers, ...draft.candidates])];
       if (!draft.cover && draft.candidates[0]) draft.cover = { type: 'url', url: draft.candidates[0] };
-      fillEmpty(more);
+      if (sameWork(target, more)) fillEmpty(more);
       renderCoverBlock();
     }
   }
@@ -420,56 +493,108 @@ async function checkDuplicate(target = draft) {
   if (msg) { msg.textContent = target.dupInfo; msg.hidden = !target.dupInfo; }
 }
 
+const editionFields = { title: '#fTitle', author: '#fAuthor', pages: '#fPages', publisher: '#fPublisher', year: '#fYear' };
+function isbnMessage(target, text) {
+  target.lookupMessage = text;
+  const node = $('#isbnMsg');
+  if (node) node.textContent = text;
+}
+
 async function findByIsbn(isbn, scanned = false) {
-  if (!draft) return;
-  if (scanned) {
-    if (!draft.editId) storedIsbn(isbn);
-    navigator.vibrate?.(60);
+  const target = draft, routeId = location.hash;
+  if (!target || target.saving) return;
+  const tick = ++isbnAttempt;
+  const before = normalizeIsbn(target.isbn);
+  const conflict = before !== isbn && (before || target.title || target.author || target.cover || target.audio);
+  const current = () => draft === target && location.hash === routeId && tick === isbnAttempt && !target.saving;
+  target.isbnInput = isbn;
+  if (conflict) {
+    // Пока издание не подтверждено, исходные ISBN и поля не меняются.
+    const input = $('#fIsbn');
+    if (input) input.value = isbn;
+    isbnMessage(target, isbn ? `Проверяю новое издание: ISBN ${isbn}…` : 'Подтвердите удаление ISBN.');
+  } else {
+    commitIsbn(target, isbn, scanned);
+    renderForm();
   }
-  const target = draft, tick = ++isbnAttempt, routeId = location.hash;
-  Object.assign(target, {
-    stage: 'form', isbn, notFound: '', notFoundScanned: scanned,
-    lookupMessage: scanned ? `ISBN считан: ${isbn}. Ищу книгу…` : `Ищу ISBN ${isbn}…`,
-  });
-  renderForm();
   if (scanned) {
+    navigator.vibrate?.(60);
     window.scrollTo(0, 0);
     $('#isbnMsg')?.focus({ preventScroll: true });
   }
-  const current = () => tick === isbnAttempt && draft === target && location.hash === routeId &&
-    target.stage === 'form' && target.isbn === isbn && !target.saving;
-  const message = (value) => {
-    target.lookupMessage = value;
-    const node = $('#isbnMsg');
-    if (node) node.textContent = value;
-  };
-  void checkDuplicate(target).catch(() => {});
-  const res = await lookupIsbn(isbn, sync.serverLookup, { onMetadata(part) {
-    if (!current()) return;
+  if (!conflict) void checkDuplicate(target).catch(() => {});
+  const res = isbn ? await lookupIsbn(isbn, sync.serverLookup, { onMetadata(part) {
+    if (!current() || conflict) return;
     target.fromCatalog = true;
     fillEmpty(part);
-    message(`Книга найдена по ISBN ${isbn}.`);
-  } }).catch(() => null);
+    isbnMessage(target, `Книга найдена по ISBN ${isbn}. Ищу обложку…`);
+  } }).catch(() => null) : null;
   if (!current()) return;
-  if (!res?.found) {
-    target.notFound = isbn;
-    message(`ISBN ${isbn} сохранён в форме, но каталоги не вернули название. Можно ввести его вручную или повторить поиск.`);
-    return;
+  const proposed = res?.found ? res : res?.suggestion;
+  if (conflict || (proposed && !res.found)) {
+    const title = proposed?.title;
+    const label = [title, proposed?.author, proposed?.year].filter(Boolean).join(' · ');
+    const ok = await confirmModal({
+      title: isbn ? (res?.found ? 'Применить это издание?' : 'Подтвердить изменение ISBN?') : 'Убрать ISBN?',
+      text: isbn
+        ? `${label ? 'Найдено: «' + label + '». ' : 'Описание не найдено. '}${proposed && !res.found ? 'Каталог не подтвердил точный ISBN. ' : ''}${conflict && title ? 'Название, автор и сведения об издании будут заменены; фото, заметка и голос останутся.' : 'Введённые данные, фото, заметка и голос останутся.'}`
+        : 'Номер будет удалён из этой записи. Остальные данные не изменятся.',
+      ok: isbn ? (title ? 'Применить издание' : 'Применить только номер') : 'Убрать номер',
+      cancel: 'Оставить как было',
+    });
+    if (!current()) return;
+    if (!ok) {
+      target.isbnInput = null;
+      const input = $('#fIsbn');
+      if (input) input.value = target.isbn;
+      isbnMessage(target, 'Запись не изменена.');
+      return;
+    }
+    commitIsbn(target, isbn, scanned);
+    if (conflict && proposed) {
+      for (const key of Object.keys(editionFields)) target[key] = proposed[key] || '';
+      target.fromCatalog = true;
+    }
+    renderForm();
+    void checkDuplicate(target).catch(() => {});
   }
-  target.fromCatalog = true;
-  target.candidates = [...new Set([...(res.covers || []), ...target.candidates])];
-  if (!target.cover && target.candidates[0]) target.cover = { type: 'url', url: target.candidates[0] };
-  fillEmpty(res);
-  message(res.covers?.length || target.cover
-    ? `Книга найдена по ISBN ${isbn}.`
-    : `Книга найдена по ISBN ${isbn}. Фото обложки можно добавить сейчас или потом.`);
+  if (isbn) {
+    applyCoverCandidates(target, res?.covers || []);
+    if (proposed) {
+      target.fromCatalog = true;
+      fillEmpty(proposed);
+    }
+    const label = res?.found ? `Книга найдена по ISBN ${isbn}.`
+      : proposed ? 'Данные каталога применены после подтверждения.' : `ISBN ${isbn} сохранён в форме, но каталоги не вернули название. Можно ввести его вручную или повторить поиск.`;
+    isbnMessage(target, label + ((res?.covers || []).length ? ' Обложки доступны ниже.' : ''));
+  } else {
+    isbnMessage(target, 'ISBN убран из формы. Сохраните запись, чтобы применить изменение.');
+  }
   renderCoverBlock();
 }
 
-// Заполнить пустые поля формы найденными данными
+function commitIsbn(target, isbn, scanned) {
+  if (normalizeIsbn(target.isbn) !== isbn) {
+    target.candidates = [];
+    target.dupInfo = '';
+    // Сохраняем даже прежнюю обложку; с предложением новой пользователь разберётся сам.
+  }
+  const wasScan = target.notFoundScanned || scanned;
+  Object.assign(target, {
+    stage: 'form', isbn: isbn || '', isbnInput: null, notFound: '', notFoundScanned: wasScan,
+    lookupMessage: isbn ? (scanned ? `ISBN считан: ${isbn}. Ищу книгу…` : `Ищу ISBN ${isbn}…`) : '',
+  });
+  if (!target.editId && wasScan) storedIsbn(isbn);
+}
+
+function applyCoverCandidates(target, covers) {
+  target.candidates = [...new Set([...(covers || []), ...(target.candidates || [])])];
+  if (!target.cover && target.candidates[0]) target.cover = { type: 'url', url: target.candidates[0] };
+}
+
+// Заполнить только пустые поля без подмены данных читателя.
 function fillEmpty(res) {
-  const map = { title: '#fTitle', author: '#fAuthor', pages: '#fPages', publisher: '#fPublisher', year: '#fYear' };
-  for (const [k, sel] of Object.entries(map)) {
+  for (const [k, sel] of Object.entries(editionFields)) {
     if (!draft[k] && res[k]) {
       draft[k] = res[k];
       const el = $(sel);
@@ -479,11 +604,42 @@ function fillEmpty(res) {
   updateSaveState();
 }
 
-// Повторный поиск по исправленному ISBN прямо из формы
 async function refindFromForm() {
-  const isbn = normalizeIsbn($('#fIsbn').value);
-  if (!isbn) { $('#isbnMsg').textContent = 'Проверьте ISBN: нужен действительный номер из 10 или 13 знаков.'; return; }
-  await findByIsbn(isbn);
+  const value = $('#fIsbn')?.value.trim();
+  if (value === undefined) return;
+  const isbn = normalizeIsbn(value);
+  if (!isbn && value) {
+    isbnMessage(draft, 'Проверьте ISBN: нужен действительный номер из 10 или 13 знаков.');
+    return;
+  }
+  if (isbn || draft.isbn) await findByIsbn(isbn);
+}
+
+async function findCoverForDraft() {
+  const target = draft;
+  if (!target || target.saving) return;
+  const isbn = normalizeIsbn(target.isbn);
+  const report = text => {
+    const node = $('#coverLookupMsg');
+    if (node) node.textContent = text;
+    else toast(text);
+  };
+  if (!isbn || normalizeIsbn($('#fIsbn')?.value) !== isbn) {
+    report('Сначала подтвердите ISBN в поле номера.');
+    return;
+  }
+  const button = $('#coverLookupBtn');
+  const routeId = location.hash, tick = isbnAttempt;
+  if (button) button.disabled = true;
+  report('Ищу обложку по ISBN…');
+  const res = await lookupIsbn(isbn, sync.serverLookup).catch(() => null);
+  if (draft !== target || location.hash !== routeId || tick !== isbnAttempt || target.saving) {
+    if (button?.isConnected) button.disabled = false;
+    return;
+  }
+  applyCoverCandidates(target, res?.covers || []);
+  renderCoverBlock();
+  report(res?.covers?.length ? 'Найдены обложки этого издания.' : 'Обложка не найдена. Можно снять фото или выбрать из галереи.');
 }
 
 // ----- сканер -----
@@ -507,6 +663,7 @@ function openScanner(onIsbn = (isbn) => findByIsbn(isbn, true), manualSel = '#is
   document.body.classList.add('scanning');
   const opener = document.activeElement;
   let closed = false, ctl, stop = () => {}, cameraId = '', cameras = [];
+  let chosen = getPref('bookScanCamera','');
   const escClose = (e) => { if (e.key === 'Escape') { e.preventDefault(); close(true); } };
   function close(restore = false) {
     if (closed) return;
@@ -553,13 +710,19 @@ function openScanner(onIsbn = (isbn) => findByIsbn(isbn, true), manualSel = '#is
     try {
       const dispose = await startScanner($('video', wrap), (isbn) => {
         if (!live()) return;
+        if (chosen && cameraId) setPref('bookScanCamera', cameraId);
         showScanCard(isbn);
       }, (state) => {
         if (!live()) return;
         msg.textContent = state === 'reading' ? 'Вижу ISBN, подтверждаю номер…'
           : state === 'other' ? 'Нужен книжный штрихкод 978 или 979, не наклейка библиотеки.'
           : 'Ищу другим способом. Держите штрихкод в рамке и немного отодвиньте телефон.';
-      }, { signal: local.signal, deviceId, onError: (e) => { if (live()) cameraError(e); }, onCamera: (track) => {
+      }, { signal: local.signal, deviceId, onError: (e) => {
+        if (!live()) return;
+        if (deviceId && ['OverconstrainedError','NotFoundError','NotReadableError'].includes(e?.name)) {
+          chosen = ''; setPref('bookScanCamera',''); void launch();
+        } else cameraError(e);
+      }, onCamera: (track) => {
         if (!live()) return;
         cameraId = track?.getSettings?.().deviceId || deviceId || '';
         Promise.resolve(navigator.mediaDevices.enumerateDevices?.()).then(list => {
@@ -576,14 +739,15 @@ function openScanner(onIsbn = (isbn) => findByIsbn(isbn, true), manualSel = '#is
   swap.onclick = () => {
     if (cameras.length < 2) return;
     const next = cameras[(cameras.findIndex(d => d.deviceId === cameraId) + 1) % cameras.length];
-    if (next && next.deviceId !== cameraId) void launch(next.deviceId);
+    if (next && next.deviceId !== cameraId) { chosen = next.deviceId; void launch(chosen); }
   };
-  void launch();
+  void launch(chosen || undefined);
 }
 
 // ----- форма -----
 function renderForm() {
   const editing = !!draft.editId;
+  if (!editing && draft.baseline === undefined) draft.baseline = draftFingerprint(newDraft());
   view.innerHTML = `
     <div class="top">
       <button class="icon-btn" id="formBack" aria-label="Назад">${ic('back')}</button>
@@ -601,10 +765,14 @@ function renderForm() {
       <label class="field">Страниц<input class="input" id="fPages" inputmode="numeric" value="${esc(draft.pages)}" style="max-width:50%"></label>
       <label class="field" for="fIsbn">ISBN (с обратной стороны книги)</label>
       <div class="input-row">
-        <input class="input" id="fIsbn" inputmode="numeric" value="${esc(draft.isbn)}" autocomplete="off">
+        <input class="input" id="fIsbn" inputmode="numeric" value="${esc(draft.isbnInput ?? draft.isbn)}" autocomplete="off">
         <button class="btn" type="button" id="fIsbnFind">${ic('search')}Найти</button>
       </div>
       <button class="btn ghost" type="button" id="rescanBtn" ${cameraAvailable() ? '' : 'hidden'}>${ic('barcode')}Сканировать ISBN</button>
+    </div>
+    <div class="card stack">
+      <span class="field">Голос: «О чём эта книжка?»</span>
+      <div id="recBlock"></div>
     </div>
     <div class="card" id="coverBlock"></div>
     <div class="card stack">
@@ -619,10 +787,6 @@ function renderForm() {
       <div class="faces" id="faces">${FACES.map(f => `<button class="face" data-r="${f.v}" aria-label="${f.label}" aria-pressed="${draft.rating === f.v}">${faceSvg(f)}</button>`).join('')}</div>
       <label class="field">Заметка<textarea class="input" id="fNote" placeholder="Что запомнилось, что рассмешило, какие слова были новыми…">${esc(draft.note)}</textarea></label>
     </div>
-    <div class="card stack">
-      <span class="field">Голос: «О чём эта книжка?»</span>
-      <div id="recBlock"></div>
-    </div>
     <div class="form-footer">
       <p class="small muted" id="saveHint"></p>
       <button class="btn big" id="saveBtn">${ic('check')}Сохранить в летопись</button>
@@ -632,14 +796,10 @@ function renderForm() {
     <input type="file" accept="image/*" id="photoGal" hidden>
   `;
   $('#formBack').onclick = async () => {
-    if (editing) { const id = draft.editId; draft = null; location.hash = `#/book/${encodeURIComponent(id)}`; return; }
-    if (draft.saving) return;
-    if (draft.title || draft.cover || draft.isbn) {
-      const ok = await confirmModal({ title: 'Начать заново?', text: 'Введённые данные этой книги не сохранятся.', ok: 'Да, заново' });
-      if (!ok) return;
-    }
-    stopRecording(true);
+    const target = draft;
+    if (!await allowDraftLeave() || draft !== target) return;
     storedIsbn(null);
+    if (editing) { draft = null; location.hash = `#/book/${encodeURIComponent(target.editId)}`; return; }
     draft = newDraft();
     renderFind();
   };
@@ -651,10 +811,9 @@ function renderForm() {
   if (rs) rs.onclick = () => openScanner((isbn) => findByIsbn(isbn, true), '#fIsbn', 'Подставить ISBN');
   $('#fIsbn').oninput = (e) => {
     isbnAttempt++;
-    draft.isbn = e.target.value;
-    if (!draft.editId && draft.notFoundScanned) storedIsbn(normalizeIsbn(draft.isbn));
-    draft.lookupMessage = '';
-    $('#isbnMsg').textContent = '';
+    draft.isbnInput = e.target.value;
+    isbnMessage(draft, '');
+    updateSaveState();
   };
   $('#fIsbn').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); refindFromForm(); } };
   $('#fIsbn').onchange = (e) => {
@@ -672,17 +831,47 @@ function renderForm() {
     const f = e.target.files && e.target.files[0];
     e.target.value = '';
     if (!f) return;
-    const blob = await shrinkPhoto(f);
-    if (draft.cover && draft.cover.objectUrl) URL.revokeObjectURL(draft.cover.objectUrl);
-    draft.cover = { type: 'blob', blob, objectUrl: URL.createObjectURL(blob) };
-    renderCoverBlock();
+    const target = draft, prior = target.cover;
+    try {
+      const blob = await shrinkPhoto(f);
+      if (draft !== target || target.saving || target.cover !== prior || !$('#coverBlock')) return;
+      setDraftCover(target, blob);
+    } catch { if (draft === target) toast('Не удалось открыть выбранное фото.'); }
   };
   $('#photoCam').onchange = onPhoto;
   $('#photoGal').onchange = onPhoto;
-  $('#saveBtn').onclick = saveDraft;
+  $('#saveBtn').onclick = () => {
+    const raw = $('#fIsbn').value.trim(), isbn = normalizeIsbn(raw);
+    if (raw !== draft.isbn && (normalizeIsbn(draft.isbn) !== isbn || !isbn)) {
+      void refindFromForm();
+      return;
+    }
+    if (raw !== draft.isbn && isbn) draft.isbn = isbn;
+    void saveDraft();
+  };
   if (editing) $('#delBtn').onclick = deleteCurrent;
   renderCoverBlock();
   renderRecBlock();
+}
+
+function setDraftCover(target, blob) {
+  if (draft !== target || target.saving || !blob?.size) return;
+  if (target.cover?.objectUrl) URL.revokeObjectURL(target.cover.objectUrl);
+  target.cover = {type:'blob', blob, objectUrl:URL.createObjectURL(blob)};
+  renderCoverBlock();
+}
+async function cropDraftCover() {
+  const target = draft, cover = target?.cover;
+  if (!cover || target.saving || $('.crop-dialog')) return;
+  const controller = new AbortController();
+  onLeave(() => controller.abort());
+  try {
+    const blob = cover.type === 'blob' ? cover.blob : cover.type === 'file' ? await db.getFileBlob(cover.fileId) : await downloadImage(cover.url);
+    if (draft !== target || target.cover !== cover || controller.signal.aborted) return;
+    if (!blob) { toast('Обложка не скачалась. Можно выбрать фото из галереи.'); return; }
+    const cropped = await editCover(blob, document.body, controller.signal);
+    if (cropped && draft === target && target.cover === cover) setDraftCover(target,cropped);
+  } catch { if (draft === target) toast('Не удалось открыть обложку для обрезки.'); }
 }
 
 function currentCoverSrc() {
@@ -709,20 +898,26 @@ function renderCoverBlock() {
       </div>
       <div class="cover-side">
         ${draft.fromCatalog ? '<span class="found-label">Найдено в каталоге</span>' : ''}
-        ${cands.length > 1 ? `<span class="small muted" style="font-weight:700">Выберите обложку:</span>
+        ${cands.length ? `<span class="small muted" style="font-weight:700">Выберите обложку:</span>
           <div class="cand-row">${cands.map((u, i) => `<button class="cand" data-c="${i}" aria-label="Обложка ${i + 1}" aria-pressed="${draft.cover && draft.cover.type === 'url' && draft.cover.url === u}">
             <div class="cover"><img alt="" data-src="${esc(u)}" hidden referrerpolicy="no-referrer"></div></button>`).join('')}</div>` : ''}
         <label class="btn secondary" for="photoCam" role="button" tabindex="0">${ic('camera')}Снять фото</label>
         <label class="btn ghost" for="photoGal" role="button" tabindex="0">${ic('image')}Из галереи</label>
+        ${cur ? '<button class="btn ghost" id="cropCoverBtn" type="button">Обрезать</button>' : ''}
+        <button class="btn ghost" id="coverLookupBtn" type="button">${ic('search')}Найти обложку по ISBN</button>
+        <span class="small muted" id="coverLookupMsg" role="status">${esc(draft.coverLookupMessage || '')}</span>
       </div>
     </div>
     ${cur ? '' : '<p class="hint" style="margin-top:10px">Без фото покажу цветную обложку с названием. Своё фото можно добавить позже.</p>'}
   `;
   $$('.cand', box).forEach(b => b.onclick = () => {
+    if (draft.cover?.objectUrl) URL.revokeObjectURL(draft.cover.objectUrl);
     draft.cover = { type: 'url', url: cands[Number(b.dataset.c)] };
     renderCoverBlock();
   });
   $$('label[role="button"]', box).forEach(l => l.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); l.click(); } });
+  $('#cropCoverBtn', box)?.addEventListener('click', cropDraftCover);
+  $('#coverLookupBtn', box)?.addEventListener('click', findCoverForDraft);
   hydrateCovers(box);
   updateSaveState();
 }
@@ -736,109 +931,177 @@ function updateSaveState() {
 }
 
 // ----- голосовая запись -----
-let rec = null; // { recorder, stream, chunks, startedAt, timer }
-let player = null;
 
+let rec = null, micRequest = null;
+let player = null, playerUrl = '', playRun = 0;
+
+function recordingBusy() { return !!(micRequest || rec); }
+function releaseMic(stream) { stream?.getTracks().forEach(t => t.stop()); }
+function markRecError(target, message) {
+  if (target && draft === target) { target.recError = message; renderRecBlock(); }
+}
 function stopRecording(discard = false) {
-  if (!rec) return Promise.resolve();
+  if (micRequest) {
+    const { target } = micRequest;
+    micRequest = null; // A late stream is released in startRecording.
+    if (!discard) markRecError(target, 'Запись не началась: доступ к микрофону ещё не получен.');
+    else if (draft === target) renderRecBlock();
+    return Promise.resolve(discard);
+  }
+  if (!rec) return Promise.resolve(true);
   const r = rec;
-  r.discard = r.discard || discard;
-  clearInterval(r.timer);
-  try { if (r.recorder.state !== 'inactive') r.recorder.stop(); }
-  catch { if (rec === r) rec = null; r.resolve(); }
-  r.stream.getTracks().forEach(t => t.stop());
+  r.discard ||= discard;
+  if (!r.stopping) {
+    r.stopping = true;
+    r.stoppedAt ||= Date.now();
+    clearInterval(r.timer);
+    // Keep the tracks until onstop has flushed the last chunks.
+    r.stopTimer = setTimeout(() => r.finish('Не удалось завершить запись.'), 4000);
+    try {
+      if (r.recorder.state !== 'inactive') r.recorder.stop();
+    } catch { r.finish('Не удалось завершить запись.'); }
+  }
   return r.finished;
 }
-
 function stopPlayer() {
+  playRun++;
   if (player) { player.pause(); player = null; }
+  if (playerUrl) { URL.revokeObjectURL(playerUrl); playerUrl = ''; }
 }
-onLeaveGlobal(() => { stopRecording(true); stopPlayer(); });
-function onLeaveGlobal(fn) { window.addEventListener('hashchange', fn); }
 
 async function startRecording() {
+  const target = draft, routeId = location.hash;
+  if (!target || target.saving || recordingBusy()) return;
+  stopPlayer();
+  target.recError = '';
+  const request = micRequest = { target };
+  renderRecBlock();
+  let stream;
+  const current = () => micRequest === request && draft === target && location.hash === routeId && !target.saving;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (!current()) { releaseMic(stream); return; }
     const types = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm', 'audio/ogg;codecs=opus'];
-    const mime = window.MediaRecorder && MediaRecorder.isTypeSupported ? types.find(t => MediaRecorder.isTypeSupported(t)) : '';
+    const mime = MediaRecorder.isTypeSupported ? types.find(t => MediaRecorder.isTypeSupported(t)) : '';
     const recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
-    const target = draft;
     let resolve;
-    const finished = new Promise((ok) => { resolve = ok; });
-    const r = rec = { recorder, stream, chunks: [], startedAt: Date.now(), discard: false, finished, resolve };
-    recorder.ondataavailable = (e) => { if (e.data && e.data.size) r.chunks.push(e.data); };
-    recorder.onstop = () => {
-      if (rec === r) rec = null;
-      if (!r.discard && draft === target && r.chunks.length) {
-        const type = (recorder.mimeType || mime || 'audio/webm').split(';')[0];
-        const blob = new Blob(r.chunks, { type });
-        target.audio = { type: 'blob', blob, sec: Math.round((Date.now() - r.startedAt) / 1000), mime: type };
-        target.audioRemoved = false;
-      }
-      r.resolve();
-      if (draft === target) renderRecBlock();
-    };
-    recorder.onerror = () => {
-      if (rec === r) rec = null;
+    const finished = new Promise(ok => { resolve = ok; });
+    const r = rec = { recorder, stream, chunks: [], startedAt: Date.now(), discard: false, finished };
+    r.finish = (error = '') => {
+      if (r.done) return;
+      r.done = true;
       clearInterval(r.timer);
-      r.stream.getTracks().forEach(t => t.stop());
-      r.resolve();
-      if (draft === target) renderRecBlock();
+      clearTimeout(r.stopTimer);
+      if (rec === r) rec = null;
+      releaseMic(stream);
+      let saved = false;
+      if (!r.discard && draft === target) {
+        if (!error && r.chunks.length) {
+          const type = (recorder.mimeType || mime || 'audio/webm').split(';')[0];
+          const blob = new Blob(r.chunks, { type });
+          target.audio = { type: 'blob', blob, sec: Math.round(((r.stoppedAt || Date.now()) - r.startedAt) / 1000), mime: type };
+          target.audioRemoved = false;
+          saved = true;
+        } else target.recError = error || 'Звук не записался. Попробуйте ещё раз.';
+      }
+      resolve(saved || r.discard);
+      if (draft === target && routeId === location.hash) renderRecBlock();
     };
+    recorder.ondataavailable = e => { if (!r.done && e.data?.size) r.chunks.push(e.data); };
+    recorder.onstop = () => r.finish();
+    recorder.onerror = () => r.finish('Запись прервалась. Попробуйте ещё раз.');
     recorder.start(1000);
-    rec.timer = setInterval(() => {
-      const s = (Date.now() - rec.startedAt) / 1000;
+    micRequest = null;
+    r.timer = setInterval(() => {
+      const elapsed = (Date.now() - r.startedAt) / 1000;
       const el = $('#recTime');
-      if (el) el.textContent = mmss(s);
-      if (s >= REC_MAX_SECONDS) stopRecording(false);
+      if (el) el.textContent = mmss(elapsed);
+      if (elapsed >= REC_MAX_SECONDS) { r.stoppedAt = Date.now(); void stopRecording(); }
     }, 250);
     renderRecBlock();
   } catch (e) {
-    toast('Нет доступа к микрофону. Разрешите его в настройках браузера.', 4000);
+    if (rec && rec.stream === stream) rec.finish('Не удалось начать запись. Проверьте микрофон.');
+    else releaseMic(stream);
+    if (current()) {
+      micRequest = null;
+      markRecError(target, e?.name === 'NotAllowedError'
+        ? 'Нет доступа к микрофону. Разрешите его в настройках браузера.'
+        : 'Не удалось начать запись. Проверьте микрофон.');
+    }
+  } finally {
+    if (micRequest === request) {
+      micRequest = null;
+      if (draft === target && routeId === location.hash) renderRecBlock();
+    }
   }
-}
-
-async function audioUrlFor(a) {
-  if (!a) return null;
-  if (a.type === 'blob') return URL.createObjectURL(a.blob);
-  if (a.type === 'file') return db.fileUrl(a.fileId);
-  return null;
 }
 
 function renderRecBlock() {
-  const box = $('#recBlock');
-  if (!box || !draft) return;
+  const box = $('#recBlock'), target = draft;
+  if (!box || !target) return;
+  const error = target.recError ? `<p class="hint" role="alert">${esc(target.recError)}</p>` : '';
+  if (micRequest?.target === target) {
+    box.innerHTML = '<p class="small muted" role="status">Жду разрешение на микрофон…</p><button class="btn ghost" id="recCancel" type="button">Отмена</button>';
+    $('#recCancel').onclick = () => stopRecording(true);
+    return;
+  }
   if (rec) {
-    box.innerHTML = `<div class="rec"><span class="rec-dot" aria-hidden="true"></span><b id="recTime">0:00</b>
-      <button class="btn accent" id="recStop">${ic('stop')}Стоп</button></div>`;
-    $('#recStop').onclick = () => stopRecording(false);
-    return;
-  }
-  if (draft.audio) {
-    box.innerHTML = `<div class="rec">
-      <button class="play" id="recPlay" aria-label="Слушать">${PLAY}</button>
-      <b>${mmss(draft.audio.sec || 0)}</b>
-      <button class="btn ghost" id="recAgain">${ic('mic')}Заново</button>
-      <button class="icon-btn" id="recDel" aria-label="Удалить запись">${ic('trash')}</button></div>`;
-    $('#recPlay').onclick = async () => {
-      if (player) { stopPlayer(); $('#recPlay').innerHTML = PLAY; return; }
-      const url = await audioUrlFor(draft.audio);
-      if (!url) return;
-      player = new Audio(url);
-      player.onended = () => { player = null; const b = $('#recPlay'); if (b) b.innerHTML = PLAY; };
-      player.play();
-      $('#recPlay').innerHTML = PAUSE;
+    box.innerHTML = `<div class="rec"><span class="rec-dot" aria-hidden="true"></span><b id="recTime">${mmss((Date.now() - rec.startedAt) / 1000)}</b>
+      <button class="btn accent" id="recStop" type="button">${ic('stop')}Стоп</button></div>`;
+    $('#recStop').onclick = () => {
+      const btn = $('#recStop');
+      btn.disabled = true; btn.textContent = 'Завершаю…';
+      rec.stoppedAt = Date.now(); void stopRecording();
     };
-    $('#recAgain').onclick = () => { stopPlayer(); startRecording(); };
-    $('#recDel').onclick = () => { stopPlayer(); draft.audio = null; draft.audioRemoved = true; renderRecBlock(); };
     return;
   }
-  box.innerHTML = `<button class="btn dashed" id="recStart">${ic('mic')}Записать рассказ (до 3 минут)</button>`;
+  if (target.audio) {
+    box.innerHTML = `<div class="rec">
+      <button class="play" id="recPlay" type="button" aria-label="Слушать">${PLAY}</button>
+      <b>${mmss(target.audio.sec || 0)}</b>
+      <button class="btn ghost" id="recAgain" type="button">${ic('mic')}Заново</button>
+      <button class="icon-btn" id="recDel" type="button" aria-label="Удалить запись">${ic('trash')}</button></div>${error}`;
+    const btn = $('#recPlay');
+    const display = playing => {
+      if (!btn.isConnected) return;
+      btn.innerHTML = playing ? PAUSE : PLAY;
+      btn.setAttribute('aria-label', playing ? 'Остановить воспроизведение' : 'Слушать');
+    };
+    btn.onclick = async () => {
+      if (player) { stopPlayer(); display(false); return; }
+      const run = ++playRun, audio = target.audio;
+      const live = () => run === playRun && draft === target && btn.isConnected;
+      btn.disabled = true;
+      try {
+        const url = audio.type === 'blob' ? URL.createObjectURL(audio.blob) : await db.fileUrl(audio.fileId);
+        if (!live()) { if (url && audio.type === 'blob') URL.revokeObjectURL(url); return; }
+        if (!url) throw new Error('missing audio');
+        if (audio.type === 'blob') playerUrl = url;
+        player = new Audio(url);
+        player.onended = () => { if (live()) { stopPlayer(); display(false); } };
+        player.onerror = () => {
+          if (live()) { stopPlayer(); markRecError(target, 'Не удалось воспроизвести запись.'); }
+        };
+        await player.play();
+        if (live()) display(true);
+      } catch {
+        if (live()) { stopPlayer(); markRecError(target, 'Не удалось воспроизвести запись.'); }
+      } finally { if (btn.isConnected) btn.disabled = false; }
+    };
+    $('#recAgain').onclick = startRecording;
+    $('#recDel').onclick = () => {
+      stopPlayer(); target.audio = null; target.audioRemoved = true; target.recError = ''; renderRecBlock();
+    };
+    return;
+  }
+  box.innerHTML = `<button class="btn dashed" id="recStart" type="button">${ic('mic')}Записать рассказ (до 3 минут)</button>${error}`;
   $('#recStart').onclick = startRecording;
-  if (!(navigator.mediaDevices && window.MediaRecorder)) $('#recStart').disabled = true;
+  if (!(navigator.mediaDevices?.getUserMedia && window.MediaRecorder)) {
+    $('#recStart').disabled = true;
+    box.insertAdjacentHTML('beforeend', '<p class="small muted">Запись голоса недоступна в этом браузере.</p>');
+  }
 }
 
-// ----- сохранение -----
 async function saveDraft() {
   const current = draft;
   const btn = $('#saveBtn');
@@ -848,7 +1111,7 @@ async function saveDraft() {
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span>Сохраняю…';
   try {
-    if (rec) await stopRecording(false);
+    if (recordingBusy() && !await stopRecording(false)) throw new Error('Проверьте голосовую запись и сохраните ещё раз.');
     const files = [];
     const stageFile = (blob) => {
       const id = db.uid();
@@ -892,13 +1155,24 @@ async function saveDraft() {
       book.audioMime = current.audio.mime;
       book.audioSec = current.audio.sec;
       book.audioChanged = true;
-    } else if (!current.audio && (current.audioRemoved || (old && old.audioFile))) {
-      if (old && old.audioFile) { book.audioFile = ''; book.audioSec = 0; book.audioChanged = true; }
+    } else if (current.audioRemoved && (old?.audioFile || old?.drive?.audioId)) {
+      book.audioFile = ''; book.audioSec = 0; book.audioChanged = true;
     }
-    await db.putBookWithFiles(book, files);
+    if (old) {
+      const changeCover = c?.type === 'blob' || !!downloadUrl;
+      const changeVoice = current.audio?.type === 'blob' || current.audioRemoved;
+      const written = await db.patchBook(old.id, fresh => !fresh.deleted && fresh.updatedAt === old.updatedAt, fresh => {
+        const update = {...book, drive:fresh.drive || {}};
+        if (!changeCover) for (const key of ['coverFile','coverUrl','coverChanged']) update[key] = fresh[key];
+        if (!changeVoice) for (const key of ['audioFile','audioMime','audioSec','audioChanged']) update[key] = fresh[key];
+        return update;
+      },files);
+      if (!written) throw new Error('Эта книга изменилась в фоне. Откройте её заново перед сохранением.');
+    } else await db.putBookWithFiles(book,files);
     setPref('lastWho', current.who);
     setPref('lastSource', current.source);
     if (draft === current) {
+      if (current.cover?.objectUrl) URL.revokeObjectURL(current.cover.objectUrl);
       draft = null;
       storedIsbn(null);
       if (location.hash === routeId) location.hash = `#/book/${encodeURIComponent(book.id)}`;
@@ -908,11 +1182,9 @@ async function saveDraft() {
       // копия обложки в телефон (если сайт разрешает), не задерживая сохранение
       downloadImage(downloadUrl).then(async (blob) => {
         if (!blob) return;
-        const fresh = await db.get('books', book.id);
-        if (fresh && !fresh.coverFile && fresh.coverUrl === downloadUrl) {
-          fresh.coverFile = await db.saveFile(blob);
-          await db.put('books', fresh);
-        }
+        const id = db.uid();
+        await db.patchBook(book.id, fresh => !fresh.deleted && !fresh.coverFile && fresh.coverUrl === downloadUrl,
+          {coverFile:id}, [{id, blob, type:blob.type}]);
       }).catch(() => {});
     }
     void sync.refreshStatus().catch(() => {});
@@ -929,6 +1201,8 @@ async function saveDraft() {
 async function deleteCurrent() {
   const ok = await confirmModal({ title: 'Удалить книгу?', text: 'Она пропадёт с полки. В Google Таблице строка останется с пометкой «удалено».', ok: 'Удалить', danger: true });
   if (!ok) return;
+  if (!draft?.editId) return;
+  await stopRecording(true);
   const b = await db.get('books', draft.editId);
   if (b) {
     b.deleted = new Date().toISOString();
@@ -947,13 +1221,18 @@ async function deleteCurrent() {
 const HERO_BG = { mama: '#DDE3F3', alexandra: '#FBE3D3', together: '#DCEBE5' };
 
 routes.book = async (r) => {
+  const askedHash = location.hash;
   const b = await db.get('books', r.arg);
+  if (location.hash !== askedHash) return;
   if (!b || b.deleted) { location.hash = '#/shelf'; return; }
   const face = FACES.find(f => f.v === b.rating);
-  const who = WHO[b.who] || WHO.mama;
+  const source = cardSources.get(b.id) || {hash: r.q.get('from') === 'chronicle' ? '#/chronicle' : '#/shelf', y:0, query:''};
+  const knownAudio = b.audioFile || b.drive?.audioId || b.audioSec;
+  const localAudio = b.audioFile ? await db.getFileBlob(b.audioFile).catch(() => null) : null;
+  if (location.hash !== askedHash) return;
   view.innerHTML = `
     <div class="book-hero" style="background:${HERO_BG[b.who] || HERO_BG.together}">
-      <a class="icon-btn back" href="#/shelf" aria-label="На полку">${ic('back')}</a>
+      <a class="icon-btn back" id="bookBack" href="${esc(source.hash)}" aria-label="Назад">${ic('back')}</a>
       <a class="icon-btn edit" href="#/add?edit=${encodeURIComponent(b.id)}" aria-label="Изменить">${ic('edit')}</a>
       ${coverHtml(b)}
       <h1>${esc(b.title)}</h1>
@@ -965,41 +1244,55 @@ routes.book = async (r) => {
       <span class="pill">${fmtDate(b.date)}</span>
       ${b.source ? `<span class="pill">${esc(SOURCES[b.source] || b.source)}</span>` : ''}
     </div>
-    ${b.audioFile ? `<div class="card audio-card">
-        <button class="play" id="bPlay" aria-label="Слушать запись">${PLAY}</button>
-        <div class="stack" style="gap:6px;flex:1"><b class="small">Рассказ о книге · ${mmss(b.audioSec || 0)}</b><div class="bar"><i id="bBar"></i></div></div>
+    ${knownAudio ? `<div class="card stack audio-panel" id="bookAudio">
+        <b>Рассказ о книге${b.audioSec ? ' · ' + mmss(b.audioSec) : ''}</b>
+        ${localAudio ? `<button class="btn accent" id="bPlay">${PLAY}<span>Слушать запись</span></button><div class="bar"><i id="bBar"></i></div>`
+          : `<p class="small muted">Запись пока недоступна на этом устройстве.</p>${b.drive?.audioId ? (sync.isConfigured() ? '<button class="btn ghost" type="button" id="restoreOneVoice">Скачать голос</button>' : '<a href="#/settings" class="btn ghost">Открыть хранилище</a>') : ''}`}
+        <p class="small" role="status" id="audioStatus"></p>
       </div>` : ''}
     ${b.note ? `<div class="card stack" style="gap:4px"><span class="small muted" style="font-weight:800">Заметка</span><div class="note-hand">${esc(b.note)}</div></div>` : ''}
     <div class="grid2">
-      <div class="mini"><b>${b.pages || '—'}</b><span>страниц</span></div>
+      <div class="mini"><b>${esc(Number(b.pages) || '—')}</b><span>страниц</span></div>
       <div class="mini">${face ? faceSvg(face, `role="img" aria-label="${face.label}"`) : '<b>—</b>'}<span>${face ? esc(face.label.toLowerCase()) : 'без оценки'}</span></div>
     </div>
     <p class="small muted" style="text-align:center">${b.isbn ? 'ISBN ' + esc(b.isbn) + ' · ' : ''}${b.dirty ? 'ещё не отправлено в Google' : (b.drive && b.drive.coverId ? 'сохранено в Google Drive' : '')}</p>
   `;
   hydrateCovers();
+  $('#bookBack').onclick = () => { returnView = source; };
   const playBtn = $('#bPlay');
-  if (playBtn) {
-    let audio = null;
-    let raf = null;
-    const tick = () => {
-      if (!audio) return;
-      const bar = $('#bBar');
-      if (bar && audio.duration && isFinite(audio.duration)) bar.style.width = (100 * audio.currentTime / audio.duration) + '%';
-      raf = requestAnimationFrame(tick);
-    };
-    const stop = () => { if (audio) audio.pause(); audio = null; cancelAnimationFrame(raf); const p = $('#bPlay'); if (p) p.innerHTML = PLAY; };
-    onLeave(stop);
+  if (playBtn && localAudio) {
+    const url = URL.createObjectURL(localAudio);
+    const audio = new Audio(url);
+    const bar = $('#bBar'), status = $('#audioStatus');
+    const label = (playing) => { playBtn.innerHTML = `${playing ? PAUSE : PLAY}<span>${playing ? 'Пауза' : 'Слушать запись'}</span>`; };
+    audio.ontimeupdate = () => { if (Number.isFinite(audio.duration) && audio.duration > 0) bar.style.width = (100 * audio.currentTime / audio.duration) + '%'; };
+    audio.onplay = () => label(true);
+    audio.onpause = audio.onended = () => label(false);
+    audio.onerror = () => { status.textContent = 'Не удалось воспроизвести запись.'; label(false); };
+    onLeave(() => { audio.pause(); URL.revokeObjectURL(url); });
     playBtn.onclick = async () => {
-      if (audio) { stop(); return; }
-      const url = await db.fileUrl(b.audioFile);
-      if (!url) { toast('Запись ещё не скачана с Google Drive'); return; }
-      audio = new Audio(url);
-      audio.onended = stop;
-      await audio.play();
-      playBtn.innerHTML = PAUSE;
-      tick();
+      if (!audio.paused) { audio.pause(); return; }
+      status.textContent = '';
+      try { await audio.play(); } catch { status.textContent = 'Запись не воспроизвелась. Попробуйте ещё раз.'; }
     };
   }
+  const restore = $('#restoreOneVoice');
+  if (restore) restore.onclick = async () => {
+    const status = $('#audioStatus');
+    restore.disabled = true;
+    status.textContent = 'Скачиваю голос…';
+    try {
+      await sync.restoreBookAudio(b.id);
+      if (!restore.isConnected) return;
+      await route();
+      $('#bookAudio')?.scrollIntoView({block:'nearest'});
+      $('#bPlay')?.focus({preventScroll:true});
+    } catch (e) {
+      if (restore.isConnected) { status.textContent = e.message; restore.disabled = false; }
+    }
+  };
+  if (r.q.get('from') === 'chronicle' && r.q.get('voice') === '1') requestAnimationFrame(() => $('#bookAudio')?.scrollIntoView({block:'nearest'}));
+
 };
 
 // ===================== ПРОВЕРКА В БИБЛИОТЕКЕ =====================
@@ -1104,11 +1397,7 @@ async function checkIsbn(isbn, scanned = false) {
     <div class="stack" style="gap:2px"><b>${esc(res.title)}</b><span class="small muted">${esc([res.author, res.year].filter(Boolean).join(' · '))}</span></div>`;
   hydrateCovers(cat);
   rememberCheck(isbn, res.title, false);
-  const nt = normTitle(res.title);
-  const similar = nt.length >= 5 ? books.filter(b => {
-    const bt = normTitle(b.title);
-    return bt && (bt === nt || (bt.length >= 8 && (bt.includes(nt) || nt.includes(bt))));
-  }) : [];
+  const similar = books.filter(book => sameWork(res, book));
   if (similar.length) {
     const sim = $('#chkSimilar');
     const card = sim.closest('.chk-card');
@@ -1116,7 +1405,7 @@ async function checkIsbn(isbn, scanned = false) {
     const head = card.querySelector('.chk-head');
     head.className = 'chk-head read';
     head.innerHTML = `${ic('check')}Похоже, уже читали — в другом издании`;
-    sim.innerHTML = `<span class="small muted" style="font-weight:700">Штрихкод другой, но название то же:</span>${readingsHtml(similar)}`;
+    sim.innerHTML = `<span class="small muted" style="font-weight:700">Другой штрихкод, совпадают название и автор:</span>${readingsHtml(similar)}`;
     hydrateCovers(sim);
     rememberCheck(isbn, res.title, true);
   }
@@ -1126,9 +1415,17 @@ async function checkText(q) {
   const isbn = normalizeIsbn(q);
   if (isbn) return checkIsbn(isbn);
   const box = $('#chkResult');
+  if (!box) return;
+  const request = ++checkRequest;
   const words = normTitle(q).split(' ').filter(w => w.length > 1);
   if (!words.length) return;
-  const books = (await db.getAll('books')).filter(b => !b.deleted);
+  let books;
+  try { books = (await db.getAll('books')).filter(b => !b.deleted); }
+  catch {
+    if (request === checkRequest && box.isConnected) box.textContent = 'Не удалось прочитать записи на устройстве.';
+    return;
+  }
+  if (request !== checkRequest || !box.isConnected) return;
   const found = books.filter(b => {
     const hay = normTitle(b.title + ' ' + (b.author || ''));
     return words.every(w => hay.includes(w));
@@ -1155,46 +1452,75 @@ routes.check = async () => {
     <section id="chkHistory"></section>`;
   $('#chkScan').onclick = () => openScanner((isbn) => checkIsbn(isbn, true), '#chkIn', 'Проверить в летописи');
   if (!cameraAvailable()) $('#chkScan').disabled = true;
-  $('#chkForm').onsubmit = (e) => { e.preventDefault(); const q = $('#chkIn').value.trim(); if (q) { checkRequest++; checkText(q); } };
+  $('#chkForm').onsubmit = (e) => { e.preventDefault(); const q = $('#chkIn').value.trim(); if (q) void checkText(q); };
   renderCheckHistory();
 };
 routes.timer = () => { location.replace('#/check'); };
 
 // ===================== ЛЕТОПИСЬ =====================
-routes.chronicle = async () => {
-  const { books } = await loadData();
+routes.chronicle = async function chronicle() {
+  const askedHash = location.hash;
+  const [{books}, keys] = await Promise.all([loadData(),db.getKeys('files')]);
+  if (askedHash !== location.hash) return;
+  const localFiles = new Set(keys);
+  const voiceOnly = getPref('chronicleVoice', 'off') === 'on';
   const years = new Map();
   for (const b of books) {
     const y = parseDate(b.date).y || 0;
     if (!years.has(y)) years.set(y, []);
     years.get(y).push(b);
   }
-  const sortedYears = [...years.keys()].sort((a, b) => b - a);
+  const yearsSorted = [...years.keys()].sort((a, b) => b - a);
+  const readings = (n) => `${n} ${plural(n, 'прочтение', 'прочтения', 'прочтений')}`;
+  const readerTile = (cls, count, label) => `<div class="mini chron-person ${cls}"><b>${count}</b><span>${label}</span></div>`;
   view.innerHTML = `
     <div class="top"><h1 class="title-hand">Летопись</h1>${syncDotHtml()}</div>
-    ${books.length ? sortedYears.map(y => {
+    ${books.length ? `<div class="chron-filters">
+      <button class="chip" id="chronVoice" type="button" aria-pressed="${voiceOnly}">${ic('mic')}С голосом</button>
+      ${voiceOnly ? '<span class="small muted">В итогах остаются все прочтения</span>' : ''}
+    </div>` : ''}
+    ${yearsSorted.map(y => {
       const list = years.get(y);
-      const mama = list.filter(b => forWho(b, 'mama'));
-      const alex = list.filter(b => forWho(b, 'alexandra'));
-      const pages = list.reduce((s, b) => s + (Number(b.pages) || 0), 0);
-      const mamaPages = mama.reduce((s, b) => s + (Number(b.pages) || 0), 0);
+      const shown = voiceOnly ? list.filter(b => readingVoiceStatus(b, localFiles) !== 'none') : list;
+      if (voiceOnly && !shown.length) return '';
+      const { total, who, pages, pageEntries, months } = readingStats(list);
+      const max = Math.max(1, ...months);
       return `<section class="year">
-        <div class="year-head"><h2>${y}</h2><span class="small muted">${nBooks(list.length)}</span></div>
+        <div class="year-head"><h2>${y || 'Без года'}</h2><span class="small muted">Всего ${readings(total)}</span></div>
         <div class="year-stats">
-          <div class="mini"><b>${mama.length}</b><span>мама</span></div>
-          <div class="mini"><b>${alex.length}</b><span>Александра</span></div>
-          <div class="mini"><b>${pages.toLocaleString('ru-RU')}</b><span>страниц</span></div>
+          ${readerTile('chron-mama', who.mama, 'Мама')}
+          ${readerTile('chron-alex', who.alexandra, 'Александра')}
+          ${readerTile('chron-together', who.together, 'Вместе')}
         </div>
-        ${mamaPages ? `<p class="small muted">Мама прочитала ${nPages(mamaPages)}</p>` : ''}
-        <div class="list">${list.map(b => `
-          <a class="li" href="#/book/${encodeURIComponent(b.id)}">
+        ${who.unassigned ? `<p class="small muted">Читатель не указан: ${who.unassigned}</p>` : ''}
+        <p class="small muted chron-pages">${pageEntries ? `${nPages(pages)} · заполнено ${pageEntries} из ${total}` : 'Страницы не указаны'}</p>
+        ${months.some(Boolean) ? `<details class="chron-months"><summary>По месяцам</summary>
+          <ol class="chron-bars" aria-label="Прочтения по месяцам">
+            ${months.map((count, i) => `<li aria-label="${MONTHS[i]}: ${readings(count)}" title="${MONTHS[i]}: ${readings(count)}">
+              <strong aria-hidden="true">${count || '–'}</strong>
+              <span class="chron-bar" aria-hidden="true"><i style="height:${Math.round(100 * count / max)}%"></i></span>
+              <span aria-hidden="true">${MONTHS_SHORT[i]}</span>
+            </li>`).join('')}
+          </ol></details>` : ''}
+        <div class="list">${shown.map(b => {
+          const audio = readingVoiceStatus(b, localFiles);
+          const reader = WHO[b.who]?.label;
+          return `<a class="li chron-entry" href="#/book/${encodeURIComponent(b.id)}?from=chronicle${voiceOnly ? '&voice=1' : ''}">
             ${coverHtml(b)}
-            <div class="t"><b>${esc(b.title)}</b><span>${esc([fmtDate(b.date), b.author].filter(Boolean).join(' · '))}</span></div>
-            <span class="who-dot who-${esc(b.who)}" title="${esc(WHO[b.who].label)}"></span>
-          </a>`).join('')}</div>
+            <div class="t"><b>${esc(b.title)}</b><span>${esc([fmtDate(b.date), b.author, reader].filter(Boolean).join(' · '))}</span>
+              ${audio === 'none' ? '' : `<span class="chron-audio">${ic('mic')}${audio === 'local' ? `Открыть запись${b.audioSec ? ` · ${mmss(b.audioSec)}` : ''}` : (audio === 'remote' ? 'Аудио не на устройстве' : 'Файл записи не найден')}</span>`}</div>
+            ${reader ? `<span class="who-dot who-${esc(b.who)}" aria-label="${esc(reader)}" title="${esc(reader)}"></span>` : ''}
+          </a>`;
+        }).join('')}</div>
       </section>`;
-    }).join('') : `<div class="card empty"><p>Здесь книги соберутся по годам: сколько прочитала мама, сколько Александра, сколько страниц.</p></div>`}
+    }).join('') || `<div class="card empty"><p>${voiceOnly ? 'Пока нет книг с голосовыми записями.' : 'Здесь соберутся ваши прочтения по годам.'}</p></div>`}
   `;
+  const toggle = $('#chronVoice', view);
+  if (toggle) toggle.onclick = async () => {
+    setPref('chronicleVoice', voiceOnly ? 'off' : 'on');
+    await route();
+    $('#chronVoice', view)?.focus({ preventScroll: true });
+  };
   hydrateCovers();
 };
 
@@ -1252,12 +1578,14 @@ routes.settings = async () => {
     </section>`}
     <section class="card stack">
       <h2 class="h2">Копия-файл</h2>
-      <p class="small muted">Полная копия всех книг с обложками и голосом в одном файле. Можно хранить где угодно, хоть на флешке.</p>
+      <p class="small muted">Файл содержит книги и медиа, которые доступны на этом устройстве. После проверки увидите, чего не хватает. Храните копию в личной папке.</p>
+      <p id="backupReport" class="small muted" role="status">${esc(backupReport)}</p>
       <div class="grid2">
         <button class="btn ghost" id="exBtn">${ic('download')}Скачать</button>
         <label class="btn ghost" for="imFile" role="button" tabindex="0">${ic('upload')}Загрузить</label>
       </div>
       <input type="file" id="imFile" accept="application/json,.json" hidden>
+      <p class="small muted">Импорт восстанавливает данные на этом устройстве; копия не отправляется автоматически на чужой или новый диск.</p>
     </section>
     <section class="card stack">
       <h2 class="h2">В этом телефоне</h2>
@@ -1301,12 +1629,14 @@ routes.settings = async () => {
     busy(btn, 'Загружаю…');
     try {
       const res = await sync.restoreFromDrive((msg) => { btn.innerHTML = `<span class="spinner"></span>${esc(msg)}`; });
-      toast(`Готово: в Google ${nBooks(res.total)}, новых в телефоне — ${res.added}`, 4000);
-      route();
-    } catch (e) {
-      toast(e.message, 5000);
-      unbusy(btn);
-    }
+      const {cover, audio} = res.media;
+      const misses = res.failures?.length
+        ? ' Не восстановлены: ' + res.failures.slice(0,4).map(f => (f.kind === 'audio' ? 'голос: ' : 'обложка: ') + f.title).join('; ') + (res.failures.length > 4 ? '…' : '.') + ' Повторите «Восстановить».'
+        : '';
+      setBackupReport(`Книг в Google: ${res.total}, новых на устройстве: ${res.added}. Обложки: ${cover.restored} из ${cover.expected}. Голос: ${audio.restored} из ${audio.expected}.` + misses);
+      if (btn.isConnected) await route();
+    } catch (e) { toast(e.message, 5000); }
+    finally { unbusy(btn); }
   };
   // Сами спрашиваем у скрипта его версию — без нажатия кнопок
   const showVer = (v) => {
@@ -1347,63 +1677,103 @@ routes.settings = async () => {
   $$('label[role="button"]').forEach(l => l.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); l.click(); } });
 };
 
+let backupReport = '';
+function setBackupReport(message) {
+  backupReport = message;
+  const report = $('#backupReport');
+  if (report) report.textContent = message;
+}
 async function exportBackup(btn) {
   const html = btn.innerHTML;
   btn.disabled = true;
   btn.innerHTML = '<span class="spinner"></span>Собираю…';
   try {
-    const books = await db.getAll('books');
-    const sessions = await db.getAll('sessions');
-    const out = [];
-    for (const b of books) {
-      const item = { ...sync.publicBook(b) };
-      if (b.coverFile) { const bl = await db.getFileBlob(b.coverFile); if (bl) item.coverData = await sync.blobToDataUrl(bl); }
-      if (b.audioFile) { const bl = await db.getFileBlob(b.audioFile); if (bl) item.audioData = await sync.blobToDataUrl(bl); }
-      out.push(item);
+    const [books,sessions] = await Promise.all([db.getAll('books'),db.getAll('sessions')]);
+    const data = await makeBackup(books,sessions,{getFileBlob:db.getFileBlob,publicBook:sync.publicBook,blobToDataUrl:sync.blobToDataUrl});
+    const {cover,audio} = data.media;
+    const counts = `Обложки: ${cover.embedded} из ${cover.expected}. Голос: ${audio.embedded} из ${audio.expected}.`;
+    const partial = cover.missing || audio.missing;
+    if (partial) {
+      const warning = 'В файл не попадут некоторые обложки или записи, которых нет на устройстве. ' + counts;
+      setBackupReport(warning);
+      const ok = await confirmModal({title:'Неполная копия',text:warning + ' Можно отменить, восстановить недостающее и скачать снова.',ok:'Скачать неполную',cancel:'Отмена',danger:true});
+      if (!ok) return;
     }
-    const data = { app: 'knizhnaya-letopis', version: 1, exportedAt: new Date().toISOString(), books: out, sessions: sessions.map(({ dirty, ...s }) => s) };
-    const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(data)], {type:'application/json'});
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `letopis-${todayStr()}.json`;
+    a.download = `letopis-${todayStr()}${partial ? '-partial' : ''}.json`;
     document.body.appendChild(a);
     a.click();
-    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-  } catch (e) {
-    toast('Не получилось: ' + e.message, 4000);
-  } finally {
-    btn.disabled = false;
-    btn.innerHTML = html;
-  }
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); },3000);
+    setBackupReport((partial ? 'Скачана неполная копия. ' : 'Копия подготовлена. ') + counts);
+  } catch(e) { toast('Не получилось: ' + e.message,4000); }
+  finally { btn.disabled = false; btn.innerHTML = html; }
 }
 
+let importingBackup = false;
 async function importBackup(file) {
-  if (!file) return;
+  if (!file || importingBackup) return;
+  importingBackup = true;
   try {
-    const data = JSON.parse(await file.text());
-    if (data.app !== 'knizhnaya-letopis') throw new Error('Это не файл летописи');
-    let added = 0;
-    for (const item of data.books || []) {
-      const local = await db.get('books', item.id);
-      if (local && (local.updatedAt || '') >= (item.updatedAt || '')) continue;
-      const { coverData, audioData, ...b } = item;
-      if (coverData) b.coverFile = await db.saveFile(await (await fetch(coverData)).blob());
-      if (audioData) b.audioFile = await db.saveFile(await (await fetch(audioData)).blob());
-      const sent = b.drive && b.drive.coverId;
-      b.dirty = !sent;
-      await db.put('books', b);
-      if (!local) added++;
+    const data = readBackup(await file.text());
+    let added = 0, missing = 0, errors = 0;
+    for (const item of data.books) {
+      try {
+        const {coverData,audioData,...raw} = item;
+        const {coverFile:ignoredCover,audioFile:ignoredAudio,dirty:ignoredDirty,coverChanged:ignoredCoverFlag,audioChanged:ignoredAudioFlag,...b} = raw;
+        const local = await db.get('books', item.id);
+        const stamp = String(b.updatedAt || '');
+        const localStamp = String(local?.updatedAt || '');
+        if (local && localStamp > stamp) continue;
+        const same = !!local && localStamp === stamp;
+        if (!same && !b.deleted && typeof b.title !== 'string') { errors++; continue; }
+        const blobs = [];
+        const record = same ? {} : {...b,drive:local?.drive || b.drive || {},dirty:!!local?.dirty};
+        const working = same ? local : {...b, ...record};
+        for (const [kind,value,fileKey,idKey] of [['cover',coverData,'coverFile','coverId'],['audio',audioData,'audioFile','audioId']]) {
+          if (b.deleted) break;
+          const previous = local?.[fileKey];
+          // An equal export can repair a missing local file but cannot replace a working one.
+          if (same && previous && await db.getFileBlob(previous)) continue;
+          let blob;
+          try { blob = await decodeBackupMedia(value,kind); } catch { /* included in missing count */ }
+          if (blob) {
+            const id = db.uid();
+            blobs.push({id,blob,type:blob.type});
+            record[fileKey] = id;
+            if (local?.dirty) record[kind === 'cover' ? 'coverChanged' : 'audioChanged'] = true;
+          } else {
+            // A partial import must not remove a working local attachment.
+            if (previous && !same) record[fileKey] = previous;
+            else if (value || working?.drive?.[idKey] || (kind === 'audio' && working?.audioSec)) missing++;
+          }
+        }
+        if (local) {
+          if (Object.keys(record).length) await db.patchBook(b.id,current => String(current.updatedAt || '') === localStamp,
+            same ? current => {
+              const safe = {...record};
+              for (const key of ['coverFile','audioFile']) if (current[key] && current[key] !== local[key]) {
+                delete safe[key]; delete safe[key === 'coverFile' ? 'coverChanged' : 'audioChanged'];
+              }
+              return Object.keys(safe).length ? safe : null;
+            } : record,blobs);
+        } else {
+          // Recheck inside the local store path: no data is sent to Google as a side effect of import.
+          const inserted = await db.patchBook(b.id,current => !current,record,blobs);
+          if (inserted) added++;
+        }
+      } catch (e) { console.warn('Backup record not imported',e); errors++; }
     }
-    for (const s of data.sessions || []) {
-      if (!(await db.get('sessions', s.id))) await db.put('sessions', { ...s, dirty: sync.isConfigured() });
+    for (const session of data.sessions || []) {
+      if (!(await db.get('sessions',session.id))) await db.put('sessions',{...session,dirty:false});
     }
-    toast(`Загружено. Новых книг: ${added}`);
+    const note = `Загружено. Новых книг: ${added}` + (missing || errors ? `. Недостающих файлов: ${missing}. Пропущенных записей: ${errors}.` : '');
+    setBackupReport(note); toast(note,5000);
     await sync.refreshStatus();
-    sync.syncNow();
-    route();
-  } catch (e) {
-    toast('Не получилось загрузить: ' + e.message, 5000);
-  }
+    if (parseHash().name === 'settings') await route();
+  } catch(e) { toast('Не получилось загрузить: ' + e.message,5000); }
+  finally { importingBackup = false; }
 }
 
 // ===================== установка на телефон =====================
@@ -1420,6 +1790,9 @@ function isStandalone() {
 
 // ===================== запуск =====================
 window.addEventListener('hashchange', route);
+window.addEventListener('beforeunload', e => {
+  if (draftNeedsGuard()) { e.preventDefault(); e.returnValue = ''; }
+});
 window.addEventListener('online', () => sync.syncNow());
 
 const badge = $('#appRelease');
@@ -1436,7 +1809,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
     if (previous && next && next !== previous && button) {
       button.hidden = false;
       button.onclick = () => {
-        if (draft && !window.confirm('Обновить экран? Несохранённые изменения формы могут пропасть.')) return;
+        if (draftNeedsGuard()) { toast('Сначала сохраните или закройте текущую книгу.'); return; }
         location.reload();
       };
     }
@@ -1456,7 +1829,12 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 
 (async function start() {
   db.askPersist();
-  await sync.refreshStatus();
+  try { await sync.refreshStatus(); }
+  catch {
+    view.innerHTML = '<div class="card stack"><b>Не удалось открыть данные летописи</b><p>Попробуйте обновить экран. Не очищайте данные приложения.</p><button id="startupRetry" class="btn" type="button">Попробовать ещё раз</button></div>';
+    $('#startupRetry').onclick = () => location.reload();
+    return;
+  }
   await route();
-  sync.syncNow();
+  void sync.syncNow();
 })();

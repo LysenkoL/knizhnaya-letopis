@@ -84,7 +84,9 @@ export function publicBook(b) {
 
 async function downloadDriveFile(id) {
   const j = await call({ action: 'file', id });
-  return base64ToBlob(j.base64, j.mime || 'application/octet-stream');
+  const blob = base64ToBlob(j.base64, j.mime || 'application/octet-stream');
+  if (!blob.size) throw new Error('Google вернул пустой файл');
+  return blob;
 }
 
 async function syncBook(book) {
@@ -93,6 +95,7 @@ async function syncBook(book) {
   if (book.coverChanged || !drive.coverId) {
     if (book.coverFile) {
       const blob = await db.getFileBlob(book.coverFile);
+      if (!blob && (book.coverChanged || !drive.coverId) && !book.coverUrl) throw new Error('Фото обложки недоступно на устройстве');
       if (blob) payload.coverDataUrl = await blobToDataUrl(blob);
     }
     if (!payload.coverDataUrl && book.coverUrl) payload.coverUrl = book.coverUrl;
@@ -100,33 +103,37 @@ async function syncBook(book) {
   if (book.audioChanged || (!drive.audioId && book.audioFile)) {
     if (book.audioFile) {
       const blob = await db.getFileBlob(book.audioFile);
-      if (blob) {
-        payload.audioDataUrl = await blobToDataUrl(blob);
-        payload.audioMime = blob.type || book.audioMime || 'audio/webm';
-      }
+      if (!blob) throw new Error('Голосовая запись недоступна на устройстве');
+      payload.audioDataUrl = await blobToDataUrl(blob);
+      payload.audioMime = blob.type || book.audioMime || 'audio/webm';
     } else {
       payload.removeAudio = true;
     }
   }
   const res = await call(payload);
 
-  // Перечитываем запись: вдруг её изменили, пока шла отправка.
-  const fresh = await db.get('books', book.id);
-  if (!fresh) return;
-  fresh.drive = { coverId: res.coverId || '', audioId: res.audioId || '' };
-  if (fresh.updatedAt === book.updatedAt) {
-    fresh.dirty = false;
-    fresh.coverChanged = false;
-    fresh.audioChanged = false;
-  }
-  // Обложка из интернета: сохраним копию с Drive и в телефон.
-  if (!fresh.coverFile && res.coverId) {
+  if (payload.audioDataUrl && !res.audioId) throw new Error('Google не подтвердил сохранение голосовой записи');
+  if (payload.coverDataUrl && !res.coverId) throw new Error('Google не подтвердил сохранение обложки');
+  const cloud = { coverId: res.coverId || '', audioId: res.audioId || '' };
+  const stillCurrent = fresh => fresh && fresh.updatedAt === book.updatedAt &&
+    fresh.audioFile === book.audioFile && fresh.coverFile === book.coverFile &&
+    fresh.coverChanged === book.coverChanged && fresh.audioChanged === book.audioChanged &&
+    fresh.deleted === book.deleted;
+  const synced = await db.patchBook(book.id, stillCurrent, {
+    drive: cloud, dirty: false, coverChanged: false, audioChanged: false,
+  });
+  // Старая выгрузка не может пометить более новую правку как сохранённую.
+  // Обложку из Drive привязываем отдельным атомарным изменением поля.
+  if (!synced?.deleted && synced && !synced.coverFile && cloud.coverId) {
     try {
-      const blob = await downloadDriveFile(res.coverId);
-      fresh.coverFile = await db.saveFile(blob);
-    } catch (e) { /* не страшно, попробуем в следующий раз */ }
+      const blob = await downloadDriveFile(cloud.coverId);
+      const id = db.uid();
+      await db.patchBook(book.id,
+        fresh => fresh && !fresh.deleted && !fresh.coverFile && !fresh.coverChanged &&
+          fresh.coverUrl === synced.coverUrl && fresh.drive?.coverId === cloud.coverId,
+        { coverFile: id }, [{ id, blob, type: blob.type }]);
+    } catch { /* можно повторить через «Восстановить» */ }
   }
-  await db.put('books', fresh);
 }
 
 async function syncSession(s) {
@@ -140,9 +147,10 @@ async function syncSession(s) {
 }
 
 let running = null;
+let requestedWhileRunning = false;
 export function syncNow() {
   if (!isConfigured()) { refreshStatus(); return Promise.resolve({ skipped: true }); }
-  if (running) return running;
+  if (running) { requestedWhileRunning = true; return running; }
   running = (async () => {
     setState('syncing', { error: '' });
     let errors = 0;
@@ -161,10 +169,36 @@ export function syncNow() {
       else setState(status.pending ? 'pending' : 'ok', { lastOk: new Date().toISOString(), error: '' });
       return { errors, lastError };
     } finally {
+      const rerun = requestedWhileRunning && errors === 0;
+      requestedWhileRunning = false;
       running = null;
+      if (rerun && status.pending) void syncNow().catch(() => {});
     }
   })();
   return running;
+}
+
+async function restoreMedia(b, kind, driveId, { allowMetadataEdits = false } = {}) {
+  const blob = await downloadDriveFile(driveId);
+  const id = db.uid();
+  const fileKey = kind + 'File';
+  const updated = await db.patchBook(b.id,
+    fresh => fresh && !fresh.deleted && (!fresh.dirty || allowMetadataEdits) &&
+      !fresh[kind + 'Changed'] && fresh.drive?.[kind + 'Id'] === driveId &&
+      fresh[fileKey] === b[fileKey],
+    { [fileKey]: id }, [{ id, blob, type: blob.type }]);
+  if (!updated) throw new Error('Книга изменилась во время загрузки. Откройте её снова.');
+  return id;
+}
+
+/** Download only the selected book's voice, without merging metadata. */
+export async function restoreBookAudio(bookId) {
+  const b = await db.get('books', bookId);
+  if (!b || b.deleted) throw new Error('Книга недоступна на устройстве');
+  if (b.audioFile && await db.getFileBlob(b.audioFile)) return b.audioFile;
+  if (b.audioChanged) throw new Error('Сначала сохраните изменения голосовой записи');
+  if (!b.drive?.audioId) throw new Error('В Google нет ссылки на эту запись');
+  return restoreMedia(b, 'audio', b.drive.audioId, { allowMetadataEdits: true });
 }
 
 // Восстановление на новом телефоне: забираем всё из Google Drive.
@@ -173,36 +207,58 @@ export async function restoreFromDrive(onProgress = () => {}) {
   const j = await call({ action: 'list' });
   let added = 0;
   for (const rb of j.books || []) {
-    const local = await db.get('books', rb.id);
-    if (local && local.dirty) continue;
-    if (local && (local.updatedAt || '') >= (rb.updatedAt || '')) continue;
-    const merged = { ...rb, dirty: false, coverChanged: false, audioChanged: false };
-    const sameCover = local && local.drive && rb.drive && local.drive.coverId === rb.drive.coverId;
-    const sameAudio = local && local.drive && rb.drive && local.drive.audioId === rb.drive.audioId;
-    merged.coverFile = sameCover ? local.coverFile : '';
-    merged.audioFile = sameAudio ? local.audioFile : '';
-    await db.put('books', merged);
-    if (!local) added++;
+    let inserting = false;
+    const merged = await db.patchBook(rb.id,
+      local => !local || (!local.dirty && (local.updatedAt || '') < (rb.updatedAt || '')),
+      local => {
+        inserting = !local;
+        const sameCover = local?.drive && rb.drive && local.drive.coverId === rb.drive.coverId;
+        const sameAudio = local?.drive && rb.drive && local.drive.audioId === rb.drive.audioId;
+        return {
+          ...rb, dirty: false, coverChanged: false, audioChanged: false,
+          deleted: rb.deleted || null,
+          coverFile: sameCover ? (local.coverFile || '') : '',
+          audioFile: sameAudio ? (local.audioFile || '') : '',
+        };
+      });
+    if (merged && inserting) added++;
   }
   for (const rs of j.sessions || []) {
     const local = await db.get('sessions', rs.id);
     if (!local) await db.put('sessions', { ...rs, dirty: false });
   }
-  // Скачиваем обложки и записи, которых нет в телефоне.
-  const books = await db.getAll('books');
-  const need = books.filter(b => !b.deleted && b.drive && ((b.drive.coverId && !b.coverFile) || (b.drive.audioId && !b.audioFile)));
-  let n = 0;
-  for (const b of need) {
-    n++;
-    onProgress(`Скачиваю обложки и записи: ${n} из ${need.length}`);
+  // Фото и голос независимы: сбой одного файла не откатывает второй.
+  const media = {
+    cover: { expected: 0, restored: 0, failed: 0 },
+    audio: { expected: 0, restored: 0, failed: 0 },
+  };
+  const failures = [];
+  const todo = [];
+  for (const b of await db.getAll('books')) {
+    if (b.deleted) continue;
+    for (const kind of ['cover', 'audio']) {
+      if (b[kind + 'Changed']) continue;
+      const driveId = b.drive?.[kind + 'Id'];
+      const fileKey = kind + 'File';
+      if (driveId && (!b[fileKey] || !await db.getFileBlob(b[fileKey]))) {
+        media[kind].expected++;
+        todo.push({ b, kind, driveId });
+      }
+    }
+  }
+  for (const [i, job] of todo.entries()) {
+    const { b, kind, driveId } = job;
+    onProgress(`Скачиваю фото и голосовые записи: ${i + 1} из ${todo.length}`);
     try {
-      if (b.drive.coverId && !b.coverFile) b.coverFile = await db.saveFile(await downloadDriveFile(b.drive.coverId));
-      if (b.drive.audioId && !b.audioFile) b.audioFile = await db.saveFile(await downloadDriveFile(b.drive.audioId));
-      await db.put('books', b);
-    } catch (e) { /* пропускаем, можно повторить */ }
+      await restoreMedia(b, kind, driveId, { allowMetadataEdits: true });
+      media[kind].restored++;
+    } catch (e) {
+      media[kind].failed++;
+      failures.push({ bookId: b.id, title: b.title, kind, message: e.message });
+    }
   }
   await refreshStatus();
-  return { added, total: (j.books || []).length };
+  return { added, total: (j.books || []).length, media, failures };
 }
 
 export async function serverLookup(isbn) {

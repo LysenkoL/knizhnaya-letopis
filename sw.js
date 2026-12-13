@@ -1,12 +1,16 @@
 // Офлайн-режим: приложение открывается и без интернета.
 // При изменении файлов приложения увеличьте номер версии.
-const VERSION = 'letopis-v11';
+const VERSION = 'letopis-v12';
 const SHELL = [
   './',
   'index.html',
+  'update.html',
   'styles.css',
   'manifest.webmanifest',
   'js/app.js',
+  'js/backup.js',
+  'js/cover-editor.js',
+  'js/reading-stats.js',
   'js/db.js',
   'js/lookup.js',
   'js/scanner.js',
@@ -30,8 +34,26 @@ const SHELL = [
   'fonts/caveat-latin-ext-700-normal.woff2',
 ];
 
-self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(SHELL.map(file => new Request(new URL(file, self.registration.scope), { cache: 'reload' })))).then(() => self.skipWaiting()));
+async function stageRelease() {
+  const scope = self.registration.scope;
+  const cache = await caches.open(VERSION);
+  const local = file => new URL(file, scope);
+  try {
+    await cache.addAll(SHELL.map(file => new Request(local(file), { cache: 'reload' })));
+    const n = VERSION.match(/^letopis-v(\d+)$/)?.[1];
+    const read = async file => (await cache.match(local(file)))?.text();
+    const [root, index, script] = await Promise.all(['./', 'index.html', 'js/app.js'].map(read));
+    const validPage = html => html?.includes(`href="styles.css?v=${n}"`) && html?.includes(`src="js/app.js?v=${n}"`);
+    if (!n || !validPage(root) || !validPage(index) || !script?.includes(`const APP_VERSION = 'v${n}';`)) {
+      throw new Error('Несогласованная версия приложения');
+    }
+  } catch (error) {
+    await caches.delete(VERSION);
+    throw error;
+  }
+}
+self.addEventListener('install', e => {
+  e.waitUntil(stageRelease().then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -53,6 +75,15 @@ self.addEventListener('fetch', (e) => {
   if (url.origin !== scope.origin || !shellPaths.has(url.pathname)) return;
   e.respondWith(caches.open(VERSION).then(async (cache) => {
     const cached = await cache.match(req, { ignoreSearch: true });
+    // The updater must learn about the deployed release instead of being served an old page.
+    if (url.pathname === new URL('update.html', scope).pathname) {
+      try {
+        const response = await fetch(req, { cache: 'no-store' });
+        if (response.ok || !cached) return response;
+      } catch (e) {
+        if (!cached) throw e;
+      }
+    }
     if (cached) return cached;
     return fetch(req);
   }));

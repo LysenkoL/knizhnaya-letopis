@@ -13,7 +13,7 @@
 <h1>Обновление «Книжной летописи»</h1>
 <p id="status" role="status">Проверяю версию сканера…</p>
 <p>Книги и фотографии при обновлении не удаляются.</p>
-<a id="open" href="./?release=11#/add" hidden>Открыть сканер v11</a>
+<a id="open" href="./#/add" hidden>Открыть сканер</a>
 <button id="retry" type="button" hidden>Проверить ещё раз</button>
 </main>
 <script>
@@ -29,25 +29,47 @@ function version(worker) {
     catch { clearTimeout(end); channel.port1.close(); resolve(null); }
   });
 }
+function releaseLabel(value) {
+  return typeof value === 'string' ? value.match(/^letopis-(v\d+)$/)?.[1] : null;
+}
+async function deployedRelease() {
+  const response = await fetch('./sw.js?releaseCheck=' + Date.now(), { cache: 'no-store' });
+  if (!response.ok) throw new Error('network');
+  const label = (await response.text()).match(/^const VERSION = ['"](letopis-v\d+)['"];/m)?.[1];
+  if (!releaseLabel(label)) throw new Error('unrecognized');
+  return label;
+}
+function showOpen(label) {
+  open.textContent = 'Открыть сканер ' + releaseLabel(label);
+  open.hidden = false;
+}
 async function check() {
   open.hidden = true;
   retry.hidden = true;
   statusBox.textContent = 'Проверяю версию сканера…';
+  let sw;
   try {
-    if (!('serviceWorker' in navigator)) throw Error('unsupported');
-    const r = await navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' });
+    sw = navigator.serviceWorker;
+    if (!sw) throw new Error('unsupported');
+    const target = await deployedRelease();
+    const r = await sw.register('./sw.js', { updateViaCache: 'none' });
     await r.update().catch(() => {});
-    for (let i = 0; i < 20; i++) {
-      if (await version(r.active) === 'letopis-v11') {
-        statusBox.textContent = 'Сканер v11 готов. На главном экране появится зелёная метка.';
-        open.hidden = false;
+    for (let i = 0; i < 24; i++) {
+      if (await version(sw.controller) === target) {
+        statusBox.textContent = 'Сканер ' + releaseLabel(target) + ' готов. Проверьте зелёную метку в приложении.';
+        showOpen(target);
         return;
       }
       await pause(450);
     }
-    statusBox.textContent = 'Новая версия ещё не загрузилась. Проверьте интернет и попробуйте ещё раз.';
+    statusBox.textContent = 'Новая версия ещё не загрузилась; установленная версия не удалена.';
   } catch {
-    statusBox.textContent = 'Не удалось проверить версию. Откройте эту страницу в Chrome и попробуйте ещё раз.';
+    statusBox.textContent = 'Не удалось проверить обновление. Проверьте интернет или откройте эту страницу в Chrome.';
+  }
+  const current = await version(sw?.controller);
+  if (releaseLabel(current)) {
+    statusBox.textContent += ' Можно открыть уже установленную версию.';
+    showOpen(current);
   }
   retry.hidden = false;
 }

@@ -32,7 +32,7 @@ function validIsbn10(s) {
 // Возвращает ISBN-13 или null.
 export function normalizeIsbn(raw) {
   const s = cleanIsbn(raw);
-  if (s.length === 13 && (s.startsWith('978') || s.startsWith('979')) && validIsbn13(s)) return s;
+  if (s.length === 13 && (s.startsWith('978') || (s.startsWith('979') && !s.startsWith('9790'))) && validIsbn13(s)) return s;
   if (s.length === 10 && validIsbn10(s)) return isbn10to13(s);
   return null;
 }
@@ -130,12 +130,13 @@ function marcRecord(rec) {
   if (!authors.length) {
     authors = fields('700').filter(d => /aut/.test(marcSub(d, '4')) || /verfasser/i.test(marcSub(d, 'e'))).map(d => flipName(marcSub(d, 'a')));
   }
-  const isbn = fields('020').map(d => normalizeIsbn(marcSub(d, 'a'))).find(Boolean) || '';
+  const isbns = [...new Set(fields('020').map(d => normalizeIsbn(marcSub(d, 'a'))).filter(Boolean))];
+  const isbn = isbns[0] || '';
   const extent = fields('300').map(d => marcSub(d, 'a')).join(' ');
   const yearField = fields('264')[0] || fields('260')[0];
   const year = yearField ? (marcSub(yearField, 'c').match(/\d{4}/) || [''])[0] : '';
   const publisher = yearField ? marcSub(yearField, 'b').replace(/[\[\]]/g, '').replace(/\s*[,:;]\s*$/, '').trim() : '';
-  return { title, author: authors.filter(Boolean).join(', '), pages: firstNumber(extent), publisher, isbn, year, cover: null };
+  return { title, author: authors.filter(Boolean).join(', '), pages: firstNumber(extent), publisher, isbn, isbns, year, cover: null };
 }
 
 async function k10Query(cql, max) {
@@ -152,12 +153,14 @@ async function k10Query(cql, max) {
 }
 
 async function fromK10(isbn) {
-  const list = await k10Query(`pica.isb=${isbn}`, 1);
-  return list[0] || null;
+  const list = await k10Query(`pica.isb=${isbn}`, 5);
+  return list.find(item => item.isbns.includes(isbn)) || null;
 }
 
 function withTimeout(promise, ms) {
-  return Promise.race([promise, new Promise(res => setTimeout(() => res(null), ms))]).catch(() => null);
+  let timer;
+  return Promise.race([promise, new Promise(res => { timer = setTimeout(() => res(null), ms); })])
+    .catch(() => null).finally(() => clearTimeout(timer));
 }
 
 // Проверяем, что картинка реально загружается и это не заглушка 1×1.
@@ -176,37 +179,59 @@ export function probeImage(url) {
   });
 }
 
-// serverLookup — запасной поиск через ваш Google-скрипт (DNB, Google Books).
+// Для вывода о другом издании одного заголовка недостаточно: нужен и автор.
+export function sameWork(a, b) {
+  const clean = value => String(value || '').normalize('NFKC').toLowerCase()
+    .replace(/ß/g, 'ss').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const authorKey = value => clean(value).split(' ').filter(Boolean).sort().join(' ');
+  const title = clean(a?.title), author = authorKey(a?.author);
+  return !!(title && author && title === clean(b?.title) && author === authorKey(b?.author));
+}
+
+// Название и изображения независимы. Устаревший сервер может вернуть
+// результат без номера издания: его показываем как предложение, не как точный матч.
 export async function lookupIsbn(isbn, serverLookup, { onMetadata = () => {} } = {}) {
+  isbn = normalizeIsbn(isbn);
+  if (!isbn) return { found: false, isbn: null, covers: [] };
+  let first = null;
   const inform = (promise) => promise.catch(() => null).then(result => {
-    if (result?.title) onMetadata(result);
-    return result?.title ? result : null;
+    if (result?.title && !first) { first = result; onMetadata(result); }
+    return result;
   });
-  const [k, g, o] = await Promise.all([inform(fromK10(isbn)), inform(fromGoogle(isbn)), inform(fromOpenLibrary(isbn))]);
-  let srv = null;
-  if (!k && !g && !o && serverLookup) srv = await inform(withTimeout(serverLookup(isbn), 10000));
-  const sources = [k, g, o, srv].filter(Boolean);
-  const pickField = (f) => {
-    for (const s of sources) if (s[f]) return s[f];
-    return f === 'pages' ? null : '';
+  const image = new Map();
+  const probe = url => {
+    if (!url) return Promise.resolve(null);
+    if (!image.has(url)) image.set(url, probeImage(url));
+    return image.get(url);
   };
-  const coverUrls = [
-    o && o.cover,
-    `https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`,
-    g && g.cover,
-    srv && srv.cover,
-  ].filter(Boolean);
-  const unique = [...new Set(coverUrls)];
-  const checked = await Promise.all(unique.map(probeImage));
+  const indirect = probe(`https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=false`);
+  const [k, g, o] = await Promise.all([inform(fromK10(isbn)), inform(fromGoogle(isbn)), inform(fromOpenLibrary(isbn))]);
+  const exactCovers = (await Promise.all([probe(o?.cover), indirect, probe(g?.cover)])).filter(Boolean);
+  let suggestion = null;
+  if (serverLookup && (!first || !exactCovers.length)) {
+    const remote = await withTimeout(Promise.resolve().then(() => serverLookup(isbn)), 10000);
+    if (remote) {
+      const match = normalizeIsbn(remote.isbn) === isbn;
+      if (match || (first && sameWork(first, remote))) {
+        const cover = await probe(remote.cover);
+        if (cover) exactCovers.push(cover);
+      }
+      if (!first && remote.title) {
+        if (match) { first = remote; onMetadata(first); }
+        else suggestion = remote;
+      }
+    }
+  }
   return {
-    found: sources.length > 0,
+    found: Boolean(first),
     isbn,
-    title: pickField('title'),
-    author: pickField('author'),
-    pages: pickField('pages'),
-    publisher: pickField('publisher'),
-    year: pickField('year'),
-    covers: checked.filter(Boolean),
+    title: first?.title || '',
+    author: first?.author || '',
+    pages: first?.pages || null,
+    publisher: first?.publisher || '',
+    year: first?.year || '',
+    covers: [...new Set(exactCovers)],
+    suggestion,
   };
 }
 
@@ -249,10 +274,11 @@ export async function searchByTitle(query) {
       add({
         title: d.title || '',
         author: (d.author_name || []).join(', '),
-        pages: d.number_of_pages_median || null,
-        isbn: ((d.isbn || []).map(normalizeIsbn).find(Boolean)) || '',
-        cover: d.cover_i ? `https://covers.openlibrary.org/b/id/${d.cover_i}-L.jpg` : null,
-        year: d.first_publish_year ? String(d.first_publish_year) : '',
+        // Open Library search results describe a work, not one exact edition.
+        pages: null,
+        isbn: '',
+        cover: null,
+        workOnly: true,
       });
     }
   }

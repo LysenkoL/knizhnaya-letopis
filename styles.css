@@ -343,3 +343,44 @@ html{scroll-padding-bottom:calc(var(--tabbar-h) + var(--safe-b) + 22px)}
 .scan-code{background:#e2f2eb;color:#174e42;padding:8px 12px;border-radius:9px;font-size:16px;letter-spacing:.02em;overflow-wrap:anywhere}
 .scan-code b{font-variant-numeric:tabular-nums}
 #chkDetails .row{margin-top:5px}
+
+/* Читательские итоги и аудио в летописи. */
+.chron-filters{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap}
+.chron-filters .chip{display:inline-flex;align-items:center;gap:6px;min-height:44px}
+.chron-filters svg,.chron-audio svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.chron-person.chron-mama{border-top:3px solid var(--ink)}
+.chron-person.chron-alex{border-top:3px solid var(--alex)}
+.chron-person.chron-together{border-top:3px solid #337966}
+.chron-person span{overflow-wrap:anywhere}
+.chron-pages{margin:0}
+.chron-months{background:#fff;border:1px solid var(--line);border-radius:12px;padding:3px 11px}
+.chron-months summary{min-height:44px;align-content:center;font-size:14px;font-weight:800;cursor:pointer}
+.chron-bars{list-style:none;padding:0 0 7px;margin:2px 0 0;display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:4px}
+.chron-bars li{min-width:0;display:grid;grid-template-rows:auto 38px auto;justify-items:center;gap:3px;font-size:11px;text-align:center}
+.chron-bar{position:relative;width:min(16px,80%);height:38px;display:block;background:#e6eeed;border-radius:4px;overflow:hidden}
+.chron-bar i{position:absolute;inset:auto 0 0;display:block;background:#337966;border-radius:3px}
+.chron-entry .t b{display:-webkit-box;white-space:normal;overflow:hidden;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere}
+.chron-entry .t .chron-audio{display:flex;align-items:center;gap:4px;color:#176250;font-weight:800;white-space:normal;overflow-wrap:anywhere}
+@media(max-width:350px){.chron-bars{grid-template-columns:repeat(6,minmax(0,1fr))}}
+
+/* Accessible actions keep the existing notebook style. */
+:root{--warn:#98500a}
+.tab-add-label{font-size:11px;font-weight:800;line-height:1.15}
+#recBlock .btn{min-height:44px}
+.audio-panel .btn{width:auto;align-self:start;min-height:44px}
+.audio-panel [role="status"]:empty,#coverLookupMsg:empty,#backupReport:empty{display:none}
+#backupReport:not(:empty){padding:8px 10px;background:#edf4fd;border-radius:8px;color:#213b59;overflow-wrap:anywhere}
+.crop-dialog{width:min(94vw,480px);width:min(94dvw,480px);max-height:92vh;max-height:92dvh;border:0;border-radius:16px;padding:0;color:var(--ink);background:#fff;box-shadow:0 12px 40px #0e12225c;overflow:auto}
+.crop-dialog::backdrop{background:#0e1222ab}
+.crop-sheet{padding:14px;display:grid;gap:8px}
+.crop-sheet canvas{display:block;width:auto;height:min(36vh,340px);height:min(36dvh,340px);max-width:100%;margin:auto;border-radius:8px;background:#f2f4f8}
+.crop-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 8px}
+.crop-controls label{display:grid;grid-column:span 2;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:8px;align-items:center;font-size:13px;font-weight:700}
+.crop-controls input{min-width:0;width:100%;min-height:34px;accent-color:var(--alex)}
+.crop-actions{display:grid;grid-template-columns:1fr 1.6fr;gap:8px}
+.crop-actions .btn,.crop-controls .btn{min-height:44px;padding-inline:8px}
+@media (orientation:landscape) and (max-height:460px){
+  .crop-sheet{grid-template-columns:1fr 1.4fr}
+  .crop-sheet h2,.crop-actions{grid-column:span 2}
+  .crop-sheet canvas{height:min(50vh,260px)}
+}

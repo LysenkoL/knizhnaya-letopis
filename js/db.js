@@ -44,6 +44,11 @@ export async function getAll(store) {
   return wrap(db.transaction(store).objectStore(store).getAll());
 }
 
+export async function getKeys(store) {
+  const db = await openDb();
+  return wrap(db.transaction(store).objectStore(store).getAllKeys());
+}
+
 export async function get(store, key) {
   if (key == null || key === '') return undefined;
   const db = await openDb();
@@ -71,6 +76,36 @@ export async function putBookWithFiles(book, files = []) {
     throw e;
   }
   await committed;
+}
+
+
+/** Atomically apply a patch to the latest record, and commit its media together.
+ * Predicate and patch run synchronously inside the transaction. A false predicate
+ * does not write any files. A caller can allow insertion by accepting undefined. */
+export async function patchBook(id, predicate, patch, files = []) {
+  const db = await openDb();
+  const tx = db.transaction(files.length ? ['books', 'files'] : ['books'], 'readwrite');
+  const books = tx.objectStore('books');
+  let next = null;
+  let failure;
+  const req = books.get(id);
+  req.onsuccess = () => {
+    try {
+      const current = req.result;
+      if (!predicate(current)) return;
+      const changes = typeof patch === 'function' ? patch(current) : patch;
+      if (!changes) return;
+      next = { ...current, ...changes, id };
+      for (const file of files) tx.objectStore('files').put(file);
+      books.put(next);
+    } catch (e) {
+      failure = e;
+      tx.abort();
+    }
+  };
+  try { await done(tx); }
+  catch (e) { throw failure || e || new Error('Изменение не сохранено'); }
+  return next;
 }
 
 export async function del(store, key) {
