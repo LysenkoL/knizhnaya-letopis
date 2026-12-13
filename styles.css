@@ -283,3 +283,52 @@ details summary{cursor:pointer;font-weight:800;min-height:44px;display:flex;alig
 .chk-mark svg{width:20px;height:20px}
 .chk-mark.read{background:var(--alex)}
 .chk-mark.new{background:var(--ok)}
+
+/* The book form must reflow instead of hiding clipped controls. */
+:root{--alex:#B65018}
+html{scroll-padding-bottom:calc(var(--tabbar-h) + var(--safe-b) + 22px)}
+.view,.view>*,
+.grid2>* ,.cover-side,.input-row>*,
+.chk-card,.chk-card>* ,.top>*{min-width:0;max-width:100%}
+.cover-main{width:clamp(74px,23vw,124px);flex:none}
+.cover-pick{gap:12px}
+.btn,.chip,.tab{overflow-wrap:anywhere;white-space:normal}
+.btn{padding-block:7px;line-height:1.2}
+.cover-side .btn{font-size:14px;min-height:44px}
+.seg button{min-height:44px;min-width:0}
+.book-hero :is(h1,.by),.lookup-status,.status,.chk-head,.row{overflow-wrap:anywhere}
+.lookup-status{color:var(--ink);font-weight:800;border-left:3px solid var(--together);padding:8px 10px;background:#E8F4EE;border-radius:4px 10px 10px 4px}
+.lookup-status:empty,#saveHint:empty{display:none}
+.camera-caption{text-align:center}
+.form-footer{position:static;padding:10px 0 0;background:none}
+.modal{align-items:flex-end;overflow:auto}
+.modal-box{max-height:calc(100vh - var(--safe-t) - var(--safe-b) - 32px);max-height:calc(100dvh - var(--safe-t) - var(--safe-b) - 32px);overflow:auto}
+.modal-btns{flex-wrap:wrap}
+.modal-btns .btn{flex:1 1 124px}
+.tab.active:not(.tab-add){background:#EDF1FA;color:var(--ink)}
+:where(button,a,label[role="button"],input,select,textarea):focus-visible{outline:2px solid #264D9C;outline-offset:3px}
+.scan-frame{height:clamp(62px,22vh,150px);height:clamp(62px,22dvh,150px);border:2px solid #fff}
+.scan-frame::after{animation:none;height:1px;opacity:.76}
+.scan-bottom{background:linear-gradient(transparent,rgba(8,13,30,.97) 34%);padding-top:32px;gap:8px}
+.scan-bottom p{max-width:440px}
+.scan-bottom .btn{min-height:44px;font-size:14px}
+@media (max-width:380px){
+  .view{padding-inline:12px}
+  .grid2{grid-template-columns:1fr}
+  .tab{font-size:10px}
+  .tab-add-circle{width:49px;height:49px}
+  .input-row .btn{padding-inline:10px}
+}
+@media (orientation:landscape) and (max-height:460px){
+  .scan-frame{top:43%;width:min(48vw,380px)}
+  .scan-top{padding-top:calc(6px + var(--safe-t))}
+  .scan-bottom{padding:10px max(12px,env(safe-area-inset-right)) calc(8px + var(--safe-b));background:#0E1222E8;display:flex;flex-flow:row wrap;justify-content:center;align-items:center;font-size:13px}
+  .scan-bottom p{flex:1 1 160px}
+  .scan-bottom .btn{width:auto;max-width:100%}
+}
+@media (prefers-reduced-motion:no-preference){
+  :is(.btn,.tab,.icon-btn,.tile) {transition:background-color .16s ease, box-shadow .16s ease, transform .14s ease}
+  :is(.btn,.tab,.icon-btn,.tile):active {transform:scale(.982)}
+  .lookup-status:not(:empty){animation:isbn-feedback .22s ease-out}
+  @keyframes isbn-feedback{from{opacity:.52}to{opacity:1}}
+}

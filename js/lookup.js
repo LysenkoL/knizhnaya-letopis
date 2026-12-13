@@ -82,7 +82,8 @@ function firstNumber(s) {
 
 async function fromGoogle(isbn) {
   const j = await getJson(`https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn}`);
-  const v = j && j.items && j.items[0] && j.items[0].volumeInfo;
+  const v = (j?.items || []).map(x => x.volumeInfo).find(x => x?.title &&
+    (x.industryIdentifiers || []).some(id => normalizeIsbn(id.identifier) === isbn));
   if (!v) return null;
   return {
     title: v.title || '',
@@ -138,7 +139,7 @@ function marcRecord(rec) {
 }
 
 async function k10Query(cql, max) {
-  const r = await fetchWithTimeout(`${K10}&maximumRecords=${max}&query=${encodeURIComponent(cql)}`, {}, 20000);
+  const r = await fetchWithTimeout(`${K10}&maximumRecords=${max}&query=${encodeURIComponent(cql)}`, {}, 10000);
   if (!r) return [];
   try {
     const xml = new DOMParser().parseFromString(await r.text(), 'application/xml');
@@ -176,10 +177,14 @@ export function probeImage(url) {
 }
 
 // serverLookup — запасной поиск через ваш Google-скрипт (DNB, Google Books).
-export async function lookupIsbn(isbn, serverLookup) {
-  const [k, g, o] = await Promise.all([fromK10(isbn), fromGoogle(isbn), fromOpenLibrary(isbn)]);
+export async function lookupIsbn(isbn, serverLookup, { onMetadata = () => {} } = {}) {
+  const inform = (promise) => promise.catch(() => null).then(result => {
+    if (result?.title) onMetadata(result);
+    return result?.title ? result : null;
+  });
+  const [k, g, o] = await Promise.all([inform(fromK10(isbn)), inform(fromGoogle(isbn)), inform(fromOpenLibrary(isbn))]);
   let srv = null;
-  if (!k && !g && !o && serverLookup) srv = await withTimeout(serverLookup(isbn), 20000);
+  if (!k && !g && !o && serverLookup) srv = await inform(withTimeout(serverLookup(isbn), 10000));
   const sources = [k, g, o, srv].filter(Boolean);
   const pickField = (f) => {
     for (const s of sources) if (s[f]) return s[f];

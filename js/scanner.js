@@ -1,14 +1,6 @@
-// Сканер штрихкода ISBN через камеру.
-// На Android (Chrome) используется встроенный BarcodeDetector,
-// на iPhone и в остальных браузерах — библиотека ZXing (лежит в папке vendor).
-//
-// Защита от ошибок: номер принимается, только когда один и тот же ISBN
-// прочитан несколько раз подряд. Одиночное «чтение» с ошибкой отбрасывается.
-
+// Считываем ISBN с контрольной цифрой. Камера открывается один раз.
+// Если встроенный распознаватель не помогает, тот же поток читает ZXing.
 import { normalizeIsbn } from './lookup.js';
-
-const CONFIRM_READS = 3;   // столько одинаковых чтений нужно
-const WINDOW = 8;          // из последних N чтений
 
 const CONSTRAINTS = {
   audio: false,
@@ -18,16 +10,19 @@ const CONSTRAINTS = {
     height: { ideal: 1080 },
   },
 };
+const FALLBACK_MS = 3200;
+let scriptLoading;
 
-function loadScript(src) {
-  return new Promise((resolve, reject) => {
-    if (window.ZXingBrowser) return resolve();
+function loadZXing() {
+  if (window.ZXingBrowser) return Promise.resolve(window.ZXingBrowser);
+  if (!scriptLoading) scriptLoading = new Promise((resolve, reject) => {
     const s = document.createElement('script');
-    s.src = src;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error('Не удалось загрузить сканер'));
+    s.src = 'vendor/zxing-browser.min.js';
+    s.onload = () => window.ZXingBrowser ? resolve(window.ZXingBrowser) : reject(new Error('Распознаватель не загрузился'));
+    s.onerror = () => { s.remove(); reject(new Error('Не удалось загрузить распознаватель')); };
     document.head.appendChild(s);
-  });
+  }).catch((e) => { scriptLoading = null; throw e; });
+  return scriptLoading;
 }
 
 async function nativeDetector() {
@@ -36,84 +31,120 @@ async function nativeDetector() {
     const supported = await window.BarcodeDetector.getSupportedFormats();
     if (!supported.includes('ean_13')) return null;
     return new window.BarcodeDetector({ formats: ['ean_13'] });
-  } catch (e) {
-    return null;
-  }
+  } catch { return null; }
 }
 
-// onIsbn(isbn13) — когда номер надёжно подтверждён.
-// onProgress(state) — 'reading' (номер виден, проверяю) или 'other' (это не ISBN).
-// Возвращает функцию stop().
-export async function startScanner(video, onIsbn, onProgress = () => {}) {
-  let stopped = false;
-  let stopFn = () => {};
-  const recent = [];
-
-  const handle = (text) => {
-    if (stopped) return false;
-    const raw = String(text || '').replace(/\D/g, '');
-    const isbn = raw.length === 13 ? normalizeIsbn(raw) : null;
+export function isbnConfirmation(maxGap = 1300) {
+  let previous = '', at = 0;
+  return (results, now = Date.now()) => {
+    const valid = Array.from(new Set(results
+      .map(value => String(value || '').trim())
+      .filter(raw => /^\d{13}$/.test(raw))
+      .map(normalizeIsbn)
+      .filter(Boolean)));
+    // Не подтверждаем посторонний код или два разных ISBN одним кадром.
+    const isbn = valid.length === 1 ? valid[0] : '';
     if (!isbn) {
-      if (raw.length) onProgress('other');
-      return false;
+      if (results.length) previous = '';
+      return { isbn: null, reading: false };
     }
-    recent.push(isbn);
-    if (recent.length > WINDOW) recent.shift();
-    const same = recent.filter(x => x === isbn).length;
-    if (same >= CONFIRM_READS) {
-      stopped = true;
-      stopFn();
-      onIsbn(isbn);
-      return true;
-    }
-    onProgress('reading');
-    return false;
+    const match = isbn === previous && now - at <= maxGap;
+    previous = isbn;
+    at = now;
+    return { isbn: match ? isbn : null, reading: true };
+  };
+}
+
+export async function startScanner(video, onIsbn, onProgress = () => {}, { signal, deviceId, onCamera = () => {}, onError = () => {} } = {}) {
+  let stopped = false, stream, controls, timer, fallbackTimer, usingFallback = false, status;
+  const confirm = isbnConfirmation();
+  const report = (state) => {
+    if (!stopped && state !== status) { status = state; onProgress(state); }
+  };
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    signal?.removeEventListener('abort', stop);
+    clearTimeout(timer);
+    clearTimeout(fallbackTimer);
+    try { controls?.stop(); } catch { /* camera is released below */ }
+    stream?.getTracks().forEach(t => t.stop());
+    if (video.srcObject === stream) video.srcObject = null;
+  };
+  if (signal?.aborted) return stop;
+  signal?.addEventListener('abort', stop, { once: true });
+  const consume = (codes) => {
+    if (stopped) return;
+    const r = confirm(codes);
+    if (r.isbn) {
+      stop();
+      onIsbn(r.isbn);
+    } else if (r.reading) report('reading');
+    else if (codes.length) report('other');
   };
 
-  const detector = await nativeDetector();
-  if (detector) {
-    const stream = await navigator.mediaDevices.getUserMedia(CONSTRAINTS);
-    video.srcObject = stream;
+  const startFallback = async () => {
+    if (stopped || usingFallback) return;
+    usingFallback = true;
+    clearTimeout(timer);
+    clearTimeout(fallbackTimer);
+    report('fallback');
+    try {
+      const Z = await loadZXing();
+      if (stopped) return;
+      const hints = new Map([[2, [Z.BarcodeFormat.EAN_13]], [3, true]]);
+      const reader = new Z.BrowserMultiFormatOneDReader(hints, { delayBetweenScanSuccess: 160, delayBetweenScanAttempts: 90 });
+      const handle = await reader.decodeFromVideoElement(video, (result) => {
+        if (result && !stopped) consume([result.getText()]);
+      });
+      if (stopped) handle.stop();
+      else controls = handle;
+    } catch (e) {
+      if (stopped) return;
+      stop();
+      onError(e);
+    }
+  };
+
+  try {
+    const constraints = deviceId
+      ? { ...CONSTRAINTS, video: { ...CONSTRAINTS.video, deviceId: { exact: deviceId } } }
+      : CONSTRAINTS;
+    stream = await navigator.mediaDevices.getUserMedia(constraints);
+    if (stopped) { stream.getTracks().forEach(t => t.stop()); return stop; }
+    const track = stream.getVideoTracks()[0];
+    const caps = track?.getCapabilities?.() || {};
+    if (caps.focusMode?.includes?.('continuous') && track.applyConstraints) {
+      // Only request it when this lens announces support; don't block decoder start.
+      void track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+    }
+    onCamera(track);
     video.setAttribute('playsinline', '');
     video.muted = true;
+    video.srcObject = stream;
     await video.play();
-    let timer = null;
-    stopFn = () => {
-      stopped = true;
-      clearTimeout(timer);
-      stream.getTracks().forEach(t => t.stop());
-      video.srcObject = null;
-    };
+    if (stopped) return stop;
+    const detector = await nativeDetector();
+    if (stopped) return stop;
+    if (!detector) { void startFallback(); return stop; }
+    fallbackTimer = setTimeout(startFallback, FALLBACK_MS);
     const loop = async () => {
-      if (stopped) return;
+      if (stopped || usingFallback) return;
       try {
         const codes = await detector.detect(video);
-        for (const c of codes) if (handle(c.rawValue)) return;
-      } catch (e) { /* кадр не готов */ }
-      timer = setTimeout(loop, 120);
+        if (!stopped && !usingFallback) consume(codes.map(c => c.rawValue));
+      } catch { /* On persistent failures the fallback timer takes over. */ }
+      if (!stopped && !usingFallback) timer = setTimeout(loop, 105);
     };
-    loop();
-    return () => stopFn();
+    void loop();
+    return stop;
+  } catch (e) {
+    if (stopped) return stop;
+    stop();
+    throw e;
   }
-
-  await loadScript('vendor/zxing-browser.min.js');
-  const Z = window.ZXingBrowser;
-  // 2 = POSSIBLE_FORMATS, 3 = TRY_HARDER (константы ZXing)
-  const hints = new Map([[2, [Z.BarcodeFormat.EAN_13]], [3, true]]);
-  const reader = new Z.BrowserMultiFormatOneDReader(hints);
-  video.setAttribute('playsinline', '');
-  video.muted = true;
-  const controls = await reader.decodeFromConstraints(CONSTRAINTS, video, (result) => {
-    if (result) handle(result.getText());
-  });
-  stopFn = () => {
-    stopped = true;
-    try { controls.stop(); } catch (e) { /* ignore */ }
-  };
-  if (stopped) stopFn();
-  return () => stopFn();
 }
 
 export function cameraAvailable() {
-  return !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  return typeof navigator.mediaDevices?.getUserMedia === 'function';
 }

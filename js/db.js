@@ -57,6 +57,22 @@ export async function put(store, value) {
   return done(tx);
 }
 
+// Book and newly created media either all commit locally or none do.
+export async function putBookWithFiles(book, files = []) {
+  const db = await openDb();
+  const tx = db.transaction(['books', 'files'], 'readwrite');
+  const committed = done(tx);
+  try {
+    files.forEach(file => tx.objectStore('files').put(file));
+    tx.objectStore('books').put(book);
+  } catch (e) {
+    tx.abort();
+    await committed.catch(() => {});
+    throw e;
+  }
+  await committed;
+}
+
 export async function del(store, key) {
   if (key == null || key === '') return;
   const db = await openDb();
